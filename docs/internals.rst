@@ -805,6 +805,10 @@ with
 
 The stream has an ID (``id``). It is used to hash the stream.
 
+Before dispatching ``on_reset``, the stream saves the incoming error code
+in ``sm_peer_reset_code``. Both directions share this callback-scoped value.
+The separate ``error_code`` field holds the outgoing reset code.
+
 A stream can be on one or more lists: see ``next_send_stream``,
 ``next_read_stream``, and so on.
 

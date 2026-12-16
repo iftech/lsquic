@@ -1397,7 +1397,8 @@ the engine to communicate with the user code:
         just one direction in IETF QUIC.
 
         This callback is optional.  The reset error can still be collected
-        during next "on read" or "on write" event.
+        during next "on read" or "on write" event.  To obtain the peer's
+        error code, call :func:`lsquic_stream_peer_reset_code` in this callback.
 
     .. member:: void (*on_hsk_done)(lsquic_conn_t *c, enum lsquic_hsk_status s)
 
@@ -1763,6 +1764,14 @@ Closing Streams
 Streams can be closed for reading, writing, or both.
 ``on_close()`` callback is called at some point after a stream is closed
 for both reading and writing,
+
+.. function:: uint64_t lsquic_stream_peer_reset_code (const lsquic_stream_t *stream)
+
+    Return the peer's error code for the current reset.  Call only inside
+    :member:`lsquic_stream_if.on_reset` for this stream.  In IETF QUIC,
+    ``how == 0`` reports RESET_STREAM and ``how == 1`` reports STOP_SENDING.
+    Save each code separately if needed after the callback.  In gQUIC,
+    ``how == 2`` reports the RST_STREAM code for both directions.
 
 .. function:: int lsquic_stream_shutdown (lsquic_stream_t *stream, int how)
 

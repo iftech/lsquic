@@ -184,13 +184,16 @@ on_close (lsquic_stream_t *stream, lsquic_stream_ctx_t *st_h)
 static struct reset_call_ctx {
     struct lsquic_stream    *stream;
     int                      how;
-} s_onreset_called = { NULL, -1, };
+    uint64_t                 code;
+} s_onreset_called = { .how = -1, };
 
 
 static void
 on_reset (lsquic_stream_t *stream, lsquic_stream_ctx_t *h, int how)
 {
-    s_onreset_called = (struct reset_call_ctx) { stream, how, };
+    s_onreset_called = (struct reset_call_ctx) {
+        stream, how, lsquic_stream_peer_reset_code(stream),
+    };
 }
 
 
@@ -853,7 +856,7 @@ test_rem_data_loc_close_and_rst_in (struct test_objs *tobjs)
     assert(!TAILQ_EMPTY(&tobjs->conn_pub.service_streams));
     assert((stream->sm_qflags & (SMQF_SERVICE_FLAGS)) == SMQF_CALL_ONCLOSE);
 
-    s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
+    s_onreset_called = (struct reset_call_ctx) { .how = -1, };
     s = lsquic_stream_rst_in(stream, 100, 1);
     assert(0 == s);
     assert(s_onreset_called.stream == stream);
@@ -1004,7 +1007,7 @@ test_loc_FIN_rem_RST (struct test_objs *tobjs)
 
     s = lsquic_stream_frame_in(stream, new_frame_in(tobjs, 0, 100, 0));
     assert(0 == s);
-    s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
+    s_onreset_called = (struct reset_call_ctx) { .how = -1, };
     s = lsquic_stream_rst_in(stream, 100, 0);
     assert(0 == s);
     assert(s_onreset_called.stream == stream);
@@ -1085,7 +1088,7 @@ test_loc_data_rem_RST (struct test_objs *tobjs)
 
     s = lsquic_stream_frame_in(stream, new_frame_in(tobjs, 0, 100, 0));
     assert(0 == s);
-    s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
+    s_onreset_called = (struct reset_call_ctx) { .how = -1, };
     s = lsquic_stream_rst_in(stream, 200, 0);
     assert(0 == s);
     assert(s_onreset_called.stream == stream);
@@ -1182,10 +1185,11 @@ test_loc_data_rem_SS (struct test_objs *tobjs)
 
     s = lsquic_stream_frame_in(stream, new_frame_in(tobjs, 0, 100, 0));
     assert(0 == s);
-    s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
+    s_onreset_called = (struct reset_call_ctx) { .how = -1, };
     lsquic_stream_stop_sending_in(stream, 12345);
     assert(s_onreset_called.stream == stream);
     assert(s_onreset_called.how == 1);
+    assert(s_onreset_called.code == 12345);
 
     /* Incoming STOP_SENDING should not affect the ability to read from
      * stream.
@@ -1465,7 +1469,7 @@ test_gapless_elision_middle (struct test_objs *tobjs)
     assert(0 == memcmp(buf, buf_out, written_to_A));
 
     /* Now reset stream B: */
-    s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
+    s_onreset_called = (struct reset_call_ctx) { .how = -1, };
     if (streamB->sm_bflags & SMBF_IETF)
         lsquic_stream_stop_sending_in(streamB, 12345);
     else
@@ -1580,7 +1584,7 @@ test_gapless_elision_beginning (struct test_objs *tobjs)
      */
     if (streamA->sm_bflags & SMBF_IETF)
     {
-        s_onreset_called = (struct reset_call_ctx) { NULL, -1, };
+        s_onreset_called = (struct reset_call_ctx) { .how = -1, };
         lsquic_stream_stop_sending_in(streamA, 12345);
         assert(s_onreset_called.stream == streamA);
         assert(s_onreset_called.how == 1);
@@ -1708,6 +1712,35 @@ test_data_flush_on_close (struct test_objs *tobjs)
 }
 
 
+static void
+test_peer_reset_code (struct test_objs *tobjs)
+{
+    struct lsquic_stream *stream;
+    uint64_t code;
+    int ietf;
+
+    stream = new_stream(tobjs, 345);
+    ietf = !!(stream->sm_bflags & SMBF_IETF);
+    code = ietf ? 0x3FFFFFFFFFFFFFFFULL : 0x8EF53BCFU;
+    s_onreset_called = (struct reset_call_ctx) { .how = -1, };
+    assert(0 == lsquic_stream_rst_in(stream, 0, code));
+    assert(s_onreset_called.stream == stream);
+    assert(s_onreset_called.how == (ietf ? 0 : 2));
+    assert(s_onreset_called.code == code);
+
+    if (ietf)
+    {
+        lsquic_stream_stop_sending_in(stream, 0);
+        assert(s_onreset_called.stream == stream);
+        assert(s_onreset_called.how == 1);
+        assert(s_onreset_called.code == 0);
+        lsquic_stream_stop_sending_in(stream, 123);
+        assert(s_onreset_called.code == 0);
+    }
+    lsquic_stream_destroy(stream);
+}
+
+
 /* In this function, we test stream termination conditions.  In particular,
  * we are interested in when the stream becomes finished (this is when
  * connection closes it and starts ignoring frames that come after this):
@@ -1726,6 +1759,7 @@ test_termination (void)
         int     ietf;
         void  (*func)(struct test_objs *);
     } test_funcs[] = {
+        { 1, 1, test_peer_reset_code, },
         { 1, 1, test_loc_FIN_rem_FIN, },
         { 1, 1, test_rem_FIN_loc_FIN, },
         { 1, 0, test_rem_data_loc_close_and_rst_in, },

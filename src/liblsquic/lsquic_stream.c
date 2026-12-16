@@ -1244,6 +1244,7 @@ lsquic_stream_rst_in (lsquic_stream_t *stream, uint64_t offset,
         {
             if (!(stream->sm_dflags & SMDF_ONRESET0))
             {
+                stream->sm_peer_reset_code = error_code;
                 stream->stream_if->on_reset(stream, stream->st_ctx, 0);
                 stream->sm_dflags |= SMDF_ONRESET0;
             }
@@ -1253,6 +1254,7 @@ lsquic_stream_rst_in (lsquic_stream_t *stream, uint64_t offset,
             if ((stream->sm_dflags & (SMDF_ONRESET0|SMDF_ONRESET1))
                                     != (SMDF_ONRESET0|SMDF_ONRESET1))
             {
+                stream->sm_peer_reset_code = error_code;
                 stream->stream_if->on_reset(stream, stream->st_ctx, 2);
                 stream->sm_dflags |= SMDF_ONRESET0|SMDF_ONRESET1;
             }
@@ -1308,6 +1310,7 @@ lsquic_stream_stop_sending_in (struct lsquic_stream *stream,
     if (stream->stream_if->on_reset && !(stream->sm_dflags & SMDF_ONRESET1)
                             && !(stream->stream_flags & STREAM_ONCLOSE_DONE))
     {
+        stream->sm_peer_reset_code = error_code;
         stream->stream_if->on_reset(stream, stream->st_ctx, 1);
         stream->sm_dflags |= SMDF_ONRESET1;
     }
@@ -4388,6 +4391,13 @@ stream_reset (struct lsquic_stream *stream, uint64_t error_code, int do_close)
         lsquic_stream_close(stream);
     else
         maybe_conn_to_tickable_if_writeable(stream, 1);
+}
+
+
+uint64_t
+lsquic_stream_peer_reset_code (const lsquic_stream_t *stream)
+{
+    return stream->sm_peer_reset_code;
 }
 
 

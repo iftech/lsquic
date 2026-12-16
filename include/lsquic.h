@@ -226,7 +226,8 @@ struct lsquic_stream_if {
      * Optional callback is called as soon as the peer resets a stream.
      * The argument `how' is either 0, 1, or 2, meaning "read", "write", and
      * "read and write", respectively (just like in shutdown(2)).  This
-     * signals the user to stop reading, writing, or both.
+     * signals the user to stop reading, writing, or both.  Call
+     * lsquic_stream_peer_reset_code() here to obtain the peer's error code.
      *
      * Note that resets differ in gQUIC and IETF QUIC.  In gQUIC, `how' is
      * always 2; in IETF QUIC, `how' is either 0 or 1 because one can reset
@@ -1890,6 +1891,14 @@ lsquic_conn_get_full_peer_cert_chain (lsquic_conn_t *);
 struct stack_st_X509 *
 lsquic_conn_get_full_cert_chain (lsquic_conn_t *);
 
+
+/**
+ * Return the peer's error code for the current on_reset callback.
+ * Valid only during on_reset for this stream.  Save the code in the
+ * application context if needed later, separately for each direction.
+ */
+uint64_t
+lsquic_stream_peer_reset_code (const lsquic_stream_t *s);
 
 /** Returns ID of the stream */
 lsquic_stream_id_t
