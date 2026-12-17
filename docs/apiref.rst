@@ -2210,14 +2210,6 @@ Miscellaneous Connection Functions
     The caller owns the returned stack and certificate references and releases
     them using ``sk_X509_pop_free(chain, X509_free)``.
 
-.. function:: struct stack_st_X509 * lsquic_conn_get_full_cert_chain (lsquic_conn_t *conn)
-
-    Compatibility alias for
-    :func:`lsquic_conn_get_full_peer_cert_chain`.
-
-    The caller owns the returned stack and certificate references and releases
-    them using ``sk_X509_pop_free(chain, X509_free)``.
-
 .. function:: lsquic_conn_ctx_t * lsquic_conn_get_ctx (const lsquic_conn_t *conn)
 
     Get user-supplied context associated with the connection.

@@ -148,13 +148,6 @@ lsquic_conn_get_full_peer_cert_chain (struct lsquic_conn *lconn)
 }
 
 
-struct stack_st_X509 *
-lsquic_conn_get_full_cert_chain (struct lsquic_conn *lconn)
-{
-    return lsquic_conn_get_full_peer_cert_chain(lconn);
-}
-
-
 void
 lsquic_conn_make_stream (struct lsquic_conn *lconn)
 {

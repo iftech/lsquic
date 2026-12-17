@@ -28,7 +28,6 @@ test_gquic_no_peer_cert (enum lsquic_version version, int server)
     memset(&cid, 0, sizeof(cid));
 
     assert(NULL == lsquic_conn_get_full_peer_cert_chain(&conn));
-    assert(NULL == lsquic_conn_get_full_cert_chain(&conn));
 
     if (server)
         conn.cn_enc_session = lsquic_enc_session_gquic_gquic_1
@@ -42,7 +41,6 @@ test_gquic_no_peer_cert (enum lsquic_version version, int server)
      * yet.  Exercise both gQUIC tables through the public API.
      */
     assert(NULL == lsquic_conn_get_full_peer_cert_chain(&conn));
-    assert(NULL == lsquic_conn_get_full_cert_chain(&conn));
     lsquic_enc_session_gquic_gquic_1.esf_destroy(conn.cn_enc_session);
 }
 
