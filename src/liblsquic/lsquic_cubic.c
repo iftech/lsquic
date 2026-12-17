@@ -61,7 +61,8 @@ cubic_update (struct lsquic_cubic *cubic, lsquic_time_t now, unsigned n_bytes)
         cubic->cu_epoch_start = now;
         if (cubic->cu_cwnd < cubic->cu_last_max_cwnd)
         {
-            cubic->cu_K = cbrt(cubic->cu_last_max_cwnd / TCP_MSS / 2);
+            cubic->cu_K = cbrt((cubic->cu_last_max_cwnd - cubic->cu_cwnd)
+                                                            / (0.4 * TCP_MSS));
             cubic->cu_origin_point = cubic->cu_last_max_cwnd;
         }
         else
@@ -226,6 +227,8 @@ lsquic_cubic_timeout (void *cong_ctl)
     cwnd = cubic->cu_cwnd;
     LSQ_DEBUG("%s(cubic)", __func__);
     cubic_reset(cubic);
+    /* Start congestion avoidance at the window reached after timeout. */
+    cubic->cu_last_max_cwnd = 0;
     cubic->cu_ssthresh = cwnd / 2;
     cubic->cu_tcp_cwnd = 2 * TCP_MSS;
     cubic->cu_cwnd = 2 * TCP_MSS;
@@ -278,6 +281,12 @@ lsquic_cubic_pacing_rate (void *cong_ctl, int in_recovery)
 }
 
 
+static int
+lsquic_cubic_bw_probe_fill_wanted (void *UNUSED_cong_ctl, lsquic_time_t UNUSED_now)
+{
+    return 0;
+}
+
 
 const struct cong_ctl_if lsquic_cong_cubic_if =
 {
@@ -290,4 +299,5 @@ const struct cong_ctl_if lsquic_cong_cubic_if =
     .cci_reinit        = lsquic_cubic_reinit,
     .cci_timeout       = lsquic_cubic_timeout,
     .cci_was_quiet     = lsquic_cubic_was_quiet,
+    .cci_bw_probe_fill_wanted = lsquic_cubic_bw_probe_fill_wanted,
 };

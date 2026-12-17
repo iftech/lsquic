@@ -113,6 +113,7 @@ typedef struct lsquic_packet_out
         PO_SENT_SZ  = (1 <<15),
         PO_LONGHEAD = (1 <<16),
         PO_ACKED_LOSS_CHAIN = (1<<17),
+        PO_BW_PROBE_FILL = (1 <<18),    /* Extra data to improve bandwidth estimation accuracy */
 
 #define POIPv6_SHIFT 20
         PO_IPv6     = (1 <<20),         /* Set if pmi_allocate was passed is_ipv6=1,
@@ -171,6 +172,8 @@ typedef struct lsquic_packet_out
 #endif
         POL_LIMITED     = 1 << 10,      /* Used to credit sc_next_limit if needed. */
         POL_FACKED   = 1 << 11,         /* Lost due to FACK check */
+        POL_SCHED_CC = 1 << 12,       /* Counted for idle restart when scheduled */
+        POL_TLP_PENDING = 1 << 13,    /* Loss record awaiting ACK or real loss */
     }                  po_lflags:16;
     unsigned char     *po_data;
 
@@ -215,6 +218,19 @@ lsquic_packet_out_avail (const lsquic_packet_out_t *p)
 {
     return (unsigned short)(p->po_n_alloc - p->po_data_sz);
 }
+
+
+/* The engine reuses the cached ciphertext on retry, so new frames
+ * must go in another packet.
+ */
+static inline int
+lsquic_packet_out_has_writeable_space (const struct lsquic_packet_out *packet,
+                                                        unsigned need_at_least)
+{
+    return !(packet->po_flags & PO_ENCRYPTED)
+        && lsquic_packet_out_avail(packet) >= need_at_least;
+}
+
 
 static inline enum packno_bits
 lsquic_packet_out_packno_bits (const lsquic_packet_out_t *p)
@@ -267,9 +283,10 @@ lsquic_packet_out_set_spin_bit (lsquic_packet_out_t *p, unsigned b)
     p->po_flags |= ((b) & 1) << POSPIN_SHIFT;
 }
 
-#define lsquic_po_header_length(lconn, po_flags, dcid_len, header_type) (   \
+#define lsquic_po_header_length(lconn, po_flags, dcid_len, header_type,     \
+                                                        token_sz) (         \
     lconn->cn_pf->pf_packout_max_header_size(lconn, po_flags, dcid_len,     \
-                                             header_type))                  \
+                                             header_type, token_sz))        \
 
 #define lsquic_packet_out_total_sz(lconn, p) (\
     (lconn)->cn_pf->pf_packout_size(lconn, p))
@@ -380,7 +397,8 @@ lsquic_packet_out_t *
 lsquic_packet_out_new (struct lsquic_mm *, struct malo *, int use_cid,
                        const struct lsquic_conn *, enum packno_bits,
                        const lsquic_ver_tag_t *, const unsigned char *nonce,
-                       const struct network_path *, enum header_type);
+                       const struct network_path *, enum header_type,
+                       size_t token_sz);
 
 void
 lsquic_packet_out_destroy (lsquic_packet_out_t *,

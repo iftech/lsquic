@@ -1,5 +1,4 @@
 /* Copyright (c) 2017 - 2026 LiteSpeed Technologies Inc.  See LICENSE. */
-/* Copyright (c) 2017 - 2026 LiteSpeed Technologies Inc.  See LICENSE. */
 /*
  * lsquic_engine.c - QUIC engine
  */
@@ -60,7 +59,6 @@
 #include "lsquic_bw_sampler.h"
 #include "lsquic_minmax.h"
 #include "lsquic_bbr.h"
-#include "lsquic_adaptive_cc.h"
 #include "lsquic_set.h"
 #include "lsquic_conn_flow.h"
 #include "lsquic_sfcw.h"
@@ -394,7 +392,7 @@ lsquic_engine_init_settings (struct lsquic_engine_settings *settings,
     settings->es_mtu_probe_timer = LSQUIC_DF_MTU_PROBE_TIMER;
     settings->es_dplpmtud        = LSQUIC_DF_DPLPMTUD;
     settings->es_cc_algo         = LSQUIC_DF_CC_ALGO;
-    settings->es_cc_rtt_thresh   = LSQUIC_DF_CC_RTT_THRESH;
+    settings->es_bbr3_loss_mode  = LSQUIC_DF_BBR3_LOSS_MODE;
     settings->es_enable_bw_sampler = LSQUIC_DF_ENABLE_BW_SAMPLER;
     settings->es_optimistic_nat  = LSQUIC_DF_OPTIMISTIC_NAT;
     settings->es_ext_http_prio   = LSQUIC_DF_EXT_HTTP_PRIO;
@@ -472,11 +470,27 @@ lsquic_engine_check_settings (const struct lsquic_engine_settings *settings,
         return -1;
     }
 
-    if (settings->es_cc_algo > 3)
+    /* Subtracting the lower bound turns out-of-range values, including
+     * negative ones, into large unsigned numbers: a single comparison
+     * covers both bounds and does not depend on the underlying type the
+     * compiler picks for the enum.
+     */
+    if ((unsigned) (settings->es_cc_algo - LSQUIC_CC_FIRST)
+            > (unsigned) (LSQUIC_CC_LAST - LSQUIC_CC_FIRST)
+                                            || settings->es_cc_algo == 3)
     {
         if (err_buf)
             snprintf(err_buf, err_buf_sz, "Invalid congestion control "
-                "algorithm value %u", settings->es_cc_algo);
+                "algorithm value %d", (int) settings->es_cc_algo);
+        return -1;
+    }
+
+    if (settings->es_bbr3_loss_mode > LSQUIC_BBR3_LOSS_HIGH)
+    {
+        if (err_buf)
+            snprintf(err_buf, err_buf_sz,
+                        "Invalid BBRv3 loss mode value %u",
+                        settings->es_bbr3_loss_mode);
         return -1;
     }
 
@@ -527,6 +541,7 @@ lsquic_engine_check_settings (const struct lsquic_engine_settings *settings,
                                 "maximum number of header sets cannot be zero");
         return -1;
     }
+
 #if LSQUIC_WEBTRANSPORT_SERVER_SUPPORT
     if(settings->es_webtransport_server)
     {
@@ -726,21 +741,18 @@ lsquic_engine_new (unsigned flags,
     if (!engine->pub.enp_tokgen)
         return NULL;
     if (engine->flags & ENG_SERVER)
-        for (i = 0; i < sizeof(engine->pub.enp_quic_ctx_sz)
-                                / sizeof(engine->pub.enp_quic_ctx_sz[0]); ++i)
+    {
+        int sz = lsquic_enc_sess_ietf_gen_quic_ctx(
+                    &engine->pub.enp_settings,
+                    engine->pub.enp_quic_ctx_buf,
+                    sizeof(engine->pub.enp_quic_ctx_buf));
+        if (sz < 0)
         {
-            int sz = lsquic_enc_sess_ietf_gen_quic_ctx(
-                        &engine->pub.enp_settings,
-                        i == 0 ? LSQVER_ID27 : LSQVER_ID29,
-                        engine->pub.enp_quic_ctx_buf[i],
-                        sizeof(engine->pub.enp_quic_ctx_buf));
-            if (sz < 0)
-            {
-                free(engine);
-                return NULL;
-            }
-            engine->pub.enp_quic_ctx_sz[i] = (unsigned) sz;
+            free(engine);
+            return NULL;
         }
+        engine->pub.enp_quic_ctx_sz = (unsigned) sz;
+    }
     engine->pub.enp_crand = &engine->crand;
     if (engine->pub.enp_settings.es_noprogress_timeout)
         engine->pub.enp_noprog_timeout
@@ -1642,12 +1654,21 @@ lsquic_engine_add_conn_to_tickable (struct lsquic_engine_public *enpub,
 }
 
 
+LSQUIC_TEST_WEAK
 void
 lsquic_engine_add_conn_to_attq (struct lsquic_engine_public *enpub,
                     lsquic_conn_t *conn, lsquic_time_t tick_time, unsigned why)
 {
     lsquic_engine_t *const engine = (lsquic_engine_t *) enpub;
-    if (conn->cn_flags & LSCONN_TICKABLE)
+
+    if (conn->cn_flags & LSCONN_NEVER_TICKABLE)
+    {
+        /* An on_close callback invoked by ci_destroy() may close another
+         * stream.  Flushing that stream can ask the pacer for another tick.
+         * Do not reacquire an engine reference after destruction has begun.
+         */;
+    }
+    else if (conn->cn_flags & LSCONN_TICKABLE)
     {
         /* Optimization: no need to add the connection to the Advisory Tick
          * Time Queue: it is about to be ticked, after which it its next tick

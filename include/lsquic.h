@@ -1,5 +1,4 @@
 /* Copyright (c) 2017 - 2026 LiteSpeed Technologies Inc.  See LICENSE. */
-/* Copyright (c) 2017 - 2026 LiteSpeed Technologies Inc.  See LICENSE. */
 
 #ifndef __LSQUIC_H__
 #define __LSQUIC_H__
@@ -26,8 +25,8 @@ extern "C" {
 #endif
 
 #define LSQUIC_MAJOR_VERSION 4
-#define LSQUIC_MINOR_VERSION 10
-#define LSQUIC_PATCH_VERSION 2
+#define LSQUIC_MINOR_VERSION 13
+#define LSQUIC_PATCH_VERSION 0
 
 #define LSQUIC_QUOTE(x)     #x
 #define LSQUIC_SVAL(v)      LSQUIC_QUOTE(v)
@@ -72,11 +71,6 @@ enum lsquic_version
     LSQVER_050,
 
     /**
-     * IETF QUIC Draft-27
-     */
-    LSQVER_ID27,
-
-    /**
      * IETF QUIC Draft-29
      */
     LSQVER_ID29,
@@ -108,7 +102,7 @@ enum lsquic_version
 
 /**
  * We currently support Google QUIC versions Q043, Q046, and Q050,
- * IETF QUIC Draft-27 and Draft-29, and IETF QUIC v1 and v2.
+ * IETF QUIC Draft-29, and IETF QUIC v1 and v2.
  * Deprecated and experimental versions are not enabled by default.
  * @see lsquic_version
  */
@@ -123,16 +117,14 @@ enum lsquic_version
                             (1 << LSQVER_RESVED))
 
 #define LSQUIC_DEPRECATED_VERSIONS ((1 << LSQVER_043) | (1 << LSQVER_046) | \
-                                    (1 << LSQVER_050) | (1 << LSQVER_ID27))
+                                    (1 << LSQVER_050))
 
 #define LSQUIC_GQUIC_HEADER_VERSIONS (1 << LSQVER_043)
 
-#define LSQUIC_IETF_VERSIONS ((1 << LSQVER_ID27) \
-                          | (1 << LSQVER_ID29) | (1 << LSQVER_I001) \
+#define LSQUIC_IETF_VERSIONS ((1 << LSQVER_ID29) | (1 << LSQVER_I001) \
                           | (1 << LSQVER_I002) | (1 << LSQVER_RESVED))
 
-#define LSQUIC_IETF_DRAFT_VERSIONS ((1 << LSQVER_ID27) \
-                                  | (1 << LSQVER_ID29) \
+#define LSQUIC_IETF_DRAFT_VERSIONS ((1 << LSQVER_ID29) \
                                   | (1 << LSQVER_RESVED))
 
 enum lsquic_hsk_status
@@ -232,6 +224,9 @@ struct lsquic_stream_if {
      * Note that resets differ in gQUIC and IETF QUIC.  In gQUIC, `how' is
      * always 2; in IETF QUIC, `how' is either 0 or 1 because one can reset
      * just one direction in IETF QUIC.
+     * On STOP_SENDING, any required RESET_STREAM is scheduled before
+     * on_reset() is called with how == 1.  The application may close the
+     * stream from the callback.  Closing it preserves the pending reset.
      */
     void (*on_reset)    (lsquic_stream_t *s, lsquic_stream_ctx_t *h, int how);
     /**
@@ -440,11 +435,32 @@ typedef struct ssl_ctx_st * (*lsquic_lookup_cert_f)(
 /** default anti-amplification factor is 3 */
 #define LSQUIC_DF_AMP_FACTOR 3
 
-/* Use Adaptive CC by default */
-#define LSQUIC_DF_CC_ALGO 3
+enum lsquic_cc
+{
+    /* This enum has explicit values so that "es_cc_algo" is backwards-
+     * compatible.  Value 3 used to select Adaptive congestion control,
+     * which has been removed; it is not reused so that settings that
+     * still use it are rejected rather than reinterpreted.
+     *
+     * TODO Convert to normal enum in next major release (5).
+     */
+    LSQUIC_CC_DEFAULT     = 0,  LSQUIC_CC_FIRST = LSQUIC_CC_DEFAULT,
+    LSQUIC_CC_CUBIC       = 1,
+    LSQUIC_CC_BBR         = 2,
+    LSQUIC_CC_BBR_COPILOT = 4,
+    LSQUIC_CC_BBR3        = 5,  LSQUIC_CC_LAST = LSQUIC_CC_BBR3,
+};
 
-/* Default value of the CC RTT threshold is 1.5 ms */
-#define LSQUIC_DF_CC_RTT_THRESH 1500
+/* Use BBRv1 by default */
+#define LSQUIC_DF_CC_ALGO LSQUIC_CC_BBR
+
+/* BBRv3 loss profile values */
+#define LSQUIC_BBR3_LOSS_REGULAR 0
+#define LSQUIC_BBR3_LOSS_MEDIUM  1
+#define LSQUIC_BBR3_LOSS_HIGH    2
+
+/* BBRv3 loss profiles are opt-in */
+#define LSQUIC_DF_BBR3_LOSS_MODE LSQUIC_BBR3_LOSS_REGULAR
 
 /* By default, bandwidth sampler is not kept alive unless requested. */
 #define LSQUIC_DF_ENABLE_BW_SAMPLER 0
@@ -759,21 +775,30 @@ struct lsquic_engine_settings {
      *  0:  Use default (@ref LSQUIC_DF_CC_ALGO)
      *  1:  Cubic
      *  2:  BBRv1
-     *  3:  Adaptive (Cubic or BBRv1)
+     *  4:  BBRv1-Copilot
+     *  5:  BBRv3
      */
-    unsigned        es_cc_algo;
+    enum lsquic_cc  es_cc_algo;
 
     /**
-     * Congestion controller RTT threshold in microseconds.
+     * BBRv3 loss tuning profile for BBRv3 connections.
      *
-     * Adaptive congestion control uses BBRv1 until RTT is determined.  At
-     * that point a permanent choice of congestion controller is made. If
-     * RTT is smaller than or equal to es_cc_rtt_thresh, congestion
-     * controller is switched to Cubic; otherwise, BBRv1 is picked.
+     *  0:  Regular BBRv3 (@ref LSQUIC_BBR3_LOSS_REGULAR)
+     *  1:  Medium-loss BBRv3 (@ref LSQUIC_BBR3_LOSS_MEDIUM)
+     *  2:  High-loss BBRv3 (@ref LSQUIC_BBR3_LOSS_HIGH)
      *
-     * The default value is @ref LSQUIC_DF_CC_RTT_THRESH.
+     * The medium- and high-loss profiles are meant for paths with random,
+     * non-congestion loss.  They respond to loss less readily, so at a
+     * congested bottleneck they queue and drop more than regular BBRv3.
+     *
+     * This does not select BBRv3 by itself; set es_cc_algo to
+     * @ref LSQUIC_CC_BBR3 for BBRv3.
+     * This can be overridden per connection at runtime using
+     * lsquic_conn_set_param(..., LSQCP_BBR3_LOSS_MODE, ...).
+     *
+     * The default value is @ref LSQUIC_DF_BBR3_LOSS_MODE.
      */
-    unsigned        es_cc_rtt_thresh;
+    unsigned        es_bbr3_loss_mode;
 
     /**
      * If you plan to call lsquic_conn_get_info(), set this to true.
@@ -2279,6 +2304,26 @@ enum lsquic_conn_param
      * lsquic_conn_get_info() enables sampling if needed for functionality.
      */
     LSQCP_ENABLE_BW_SAMPLER = 2,
+    /**
+     * Congestion control algorithm to use for this connection.
+     *
+     * Type: enum lsquic_cc
+     * Default: inherited from es_cc_algo.
+     *
+     * Values are the same as for es_cc_algo.
+     */
+    LSQCP_CC_ALGO = 3,
+    /**
+     * Set BBRv3 loss tuning profile for this connection.
+     *
+     * Type: int
+     * Default: inherited from es_bbr3_loss_mode.
+     *
+     * Valid values are LSQUIC_BBR3_LOSS_REGULAR, LSQUIC_BBR3_LOSS_MEDIUM,
+     * and LSQUIC_BBR3_LOSS_HIGH.  This parameter only applies to BBRv3
+     * connections.
+     */
+    LSQCP_BBR3_LOSS_MODE = 4,
 };
 
 struct lsquic_conn_info

@@ -46,7 +46,7 @@
 #include "lsquic_bw_sampler.h"
 #include "lsquic_minmax.h"
 #include "lsquic_bbr.h"
-#include "lsquic_adaptive_cc.h"
+#include "lsquic_bbr3.h"
 #include "lsquic_send_ctl.h"
 #include "lsquic_ver_neg.h"
 #include "lsquic_packet_out.h"
@@ -753,6 +753,58 @@ test_later_headers_wait_for_encoder (const int want_write)
 }
 
 
+/* STOP_SENDING that arrives while a later header block (such as the final
+ * response after a 103) waits for encoder stream output must surface as a
+ * write error rather than as temporary backpressure.
+ */
+static void
+test_stop_sending_while_later_headers_pending (void)
+{
+    struct test_objs tobjs;
+    struct lsquic_stream *stream;
+    ssize_t nw;
+    int s;
+
+    /* For our tests purposes, we treat headers as an opaque object */
+    struct lsquic_http_headers *headers = (void *) 1;
+
+    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+
+    stream = new_stream(&tobjs, 4 * __LINE__, 0x1000);
+
+    /* 103 response is written out in full */
+    test_vals.status = QWH_FULL;
+    test_vals.prefix_sz = 2;
+    test_vals.headers_sz = 40;
+    test_vals.completion_offset = 0;
+    s_enc_off = 0;
+    s = lsquic_stream_send_headers(stream, headers, 0);
+    assert(0 == s);
+    assert(SSHS_BEGIN == stream->sm_send_headers_state);
+
+    /* Final headers are blocked on the encoder stream */
+    test_vals.status = QWH_PARTIAL;
+    test_vals.completion_offset = 10;
+    s = lsquic_stream_send_headers(stream, headers, 0);
+    assert(0 == s);
+    assert(SSHS_ENC_SENDING == stream->sm_send_headers_state);
+    errno = 0;
+    nw = lsquic_stream_write(stream, "hello", 5);
+    assert(0 == nw);
+
+    lsquic_stream_stop_sending_in(stream, 12345);
+
+    errno = 0;
+    nw = lsquic_stream_write(stream, "hello", 5);
+    assert(-1 == nw);
+    assert(ECONNRESET == errno);
+
+    lsquic_stream_destroy(stream);
+    deinit_test_objs(&tobjs);
+    s_enc_off = 0;
+}
+
+
 /* Create a new stream frame.  Each stream frame has a real packet_in to
  * back it up, just like in real code.  The contents of the packet do
  * not matter.
@@ -1052,6 +1104,56 @@ test_hq_filter_error_is_readable (void)
 }
 
 
+/* A rejected frame type stops reading even when buffered data follows a
+ * gap in the hash data_in.
+ */
+static void
+test_hq_filter_error_with_gap (void)
+{
+    struct test_objs tobjs;
+    struct lsquic_stream *stream;
+    struct stream_frame *frame;
+    const unsigned char contiguous[] = {
+        0x01, 0x03, 0x00, 0x00, 0xC0 | 25,  /* HEADERS: :status 200 */
+        0x00, 0x04, 'a', 'b', 'c', 'd',     /* DATA */
+        0x08, 0x10, 'X', 'X',               /* Reserved type 0x08, truncated */
+    };
+    const char expected[] = "HTTP/1.1 200 OK\r\n\r\nabcd";
+    unsigned char buf[0x100];
+    ssize_t nr;
+    int s;
+
+    init_test_objs(&tobjs, 0x1000, 0x1000, SCF_IETF);
+
+    stream = new_stream(&tobjs, 0, 0x1000);
+    stream->data_in->di_if->di_destroy(stream->data_in);
+    stream->data_in = lsquic_data_in_hash_new(&tobjs.conn_pub, stream->id, 0);
+    assert(stream->data_in);
+
+    frame = new_frame_in(&tobjs, 0, sizeof(contiguous), 0);
+    memcpy((unsigned char *) frame->data_frame.df_data, contiguous,
+                                                        sizeof(contiguous));
+    s = lsquic_stream_frame_in(stream, frame);
+    assert(0 == s);
+
+    frame = new_frame_in(&tobjs, sizeof(contiguous) + 20, 10, 0);
+    s = lsquic_stream_frame_in(stream, frame);
+    assert(0 == s);
+
+    nr = lsquic_stream_read(stream, buf, sizeof(buf));
+    assert(nr == (ssize_t) strlen(expected));
+    assert(0 == memcmp(buf, expected, nr));
+    assert(stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
+
+    nr = lsquic_stream_read(stream, buf, sizeof(buf));
+    assert(-1 == nr);
+    assert(EWOULDBLOCK == errno);
+
+    lsquic_stream_destroy(stream);
+    deinit_test_objs(&tobjs);
+}
+
+
 int
 main (int argc, char **argv)
 {
@@ -1081,6 +1183,7 @@ main (int argc, char **argv)
     test_headers_wantwrite_restoration(1);
     test_later_headers_wait_for_encoder(0);
     test_later_headers_wait_for_encoder(1);
+    test_stop_sending_while_later_headers_pending();
     test_read_headers(0, 0);
     test_read_headers(0, 1);
     test_read_headers(1, 0);
@@ -1090,6 +1193,7 @@ main (int argc, char **argv)
     test_gquic_hset_limit();
     test_read_headers_http1x();
     test_hq_filter_error_is_readable();
+    test_hq_filter_error_with_gap();
 
     return 0;
 }

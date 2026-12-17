@@ -1,9 +1,49 @@
 /* Copyright (c) 2017 - 2026 LiteSpeed Technologies Inc.  See LICENSE. */
 #include <assert.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "lsquic.h"
+
+
+static void
+test_cc_settings (unsigned flags)
+{
+    struct lsquic_engine_settings settings;
+    const enum lsquic_cc valid[] = {
+        LSQUIC_CC_DEFAULT, LSQUIC_CC_CUBIC, LSQUIC_CC_BBR,
+        LSQUIC_CC_BBR_COPILOT, LSQUIC_CC_BBR3,
+    };
+    const unsigned invalid[] = { 3, LSQUIC_CC_BBR3 + 1, UINT_MAX, };
+    char errbuf[128];
+    unsigned i;
+
+    lsquic_engine_init_settings(&settings, flags);
+    assert(LSQUIC_CC_DEFAULT == 0);
+    assert(LSQUIC_CC_CUBIC == 1);
+    assert(LSQUIC_CC_BBR == 2);
+    assert(LSQUIC_CC_BBR_COPILOT == 4);
+    assert(LSQUIC_CC_BBR3 == 5);
+    assert(LSQCP_CC_ALGO == 3);
+    assert(LSQCP_BBR3_LOSS_MODE == 4);
+    assert(settings.es_cc_algo == LSQUIC_CC_BBR);
+    assert(settings.es_cc_algo == LSQUIC_DF_CC_ALGO);
+    for (i = 0; i < sizeof(valid) / sizeof(valid[0]); ++i)
+    {
+        settings.es_cc_algo = valid[i];
+        assert(0 == lsquic_engine_check_settings(&settings, flags, NULL, 0));
+    }
+    for (i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+    {
+        settings.es_cc_algo = invalid[i];
+        assert(0 != lsquic_engine_check_settings(&settings, flags, NULL, 0));
+        errbuf[0] = '\0';
+        assert(0 != lsquic_engine_check_settings(&settings, flags,
+                                                    errbuf, sizeof(errbuf)));
+        assert(strstr(errbuf, "Invalid congestion control algorithm value"));
+    }
+}
 
 
 int
@@ -16,6 +56,8 @@ main (void)
     const unsigned flags = LSENG_SERVER;
 
     assert(0 == lsquic_global_init(LSQUIC_GLOBAL_SERVER));
+    test_cc_settings(0);
+    test_cc_settings(LSENG_SERVER);
     lsquic_engine_init_settings(&settings, flags);
     assert(settings.es_max_header_sets == LSQUIC_DF_MAX_HEADER_SETS_SERVER);
     assert(0 == lsquic_engine_check_settings(&settings, flags, NULL, 0));

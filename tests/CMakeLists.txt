@@ -32,7 +32,9 @@ SET(TESTS
     alt_svc_ver
     arr
     attq
+    bbr
     blocked_gquic_be
+    bbr3
     bw_sampler
     cert_chain
     conn_close_gquic_be
@@ -42,7 +44,9 @@ SET(TESTS
     dec
     di_nocopy
     elision
+    ecn_ietf
     engine_ctor
+    engine_attq_use_after_free
     export_key
     frame_chop
     frame_reader
@@ -54,9 +58,11 @@ SET(TESTS
     http1x_if
     lsquic_hash
     mini_conn_delay
+    mini_conn_retry
     new_connection_id
     packet_out
     packet_resize
+    path_ietf
     packno_len
     path
     parse_packet_in
@@ -126,6 +132,16 @@ FOREACH(TEST_NAME ${TESTS})
     ENDIF()
     ADD_TEST(${TEST_NAME} test_${TEST_NAME})
 ENDFOREACH()
+
+IF(LSQUIC_BIN)
+    ADD_EXECUTABLE(test_cbr_client test_cbr_client.c ../bin/prog.c
+                                    ../bin/test_common.c ../bin/test_cert.c)
+    TARGET_INCLUDE_DIRECTORIES(test_cbr_client PRIVATE ${PROJECT_BINARY_DIR}/bin
+                                                    ${EVENT_INCLUDE_DIR})
+    GET_TARGET_PROPERTY(CBR_CLIENT_LIBRARIES cbr_client LINK_LIBRARIES)
+    TARGET_LINK_LIBRARIES(test_cbr_client ${CBR_CLIENT_LIBRARIES} ${LIB_FLAGS})
+    ADD_TEST(cbr_client test_cbr_client)
+ENDIF()
 
 ADD_EXECUTABLE(test_stream test_stream.c ${ADDL_SOURCES})
 TARGET_LINK_LIBRARIES(test_stream ${LIBS} ${LIB_FLAGS})
@@ -202,3 +218,15 @@ ADD_TEST(rechist test_rechist)
 
 ADD_EXECUTABLE(test_trechist test_trechist.c ../src/liblsquic/lsquic_trechist.c)
 ADD_TEST(trechist test_trechist)
+
+# The host-side harness regression uses mocks and does not require Docker.
+IF (UNIX)
+    FIND_PROGRAM(BASH_EXECUTABLE bash)
+    FIND_PROGRAM(JQ_EXECUTABLE jq)
+    IF (BASH_EXECUTABLE AND JQ_EXECUTABLE AND EXISTS
+            "${PROJECT_SOURCE_DIR}/perf-harness/scripts/run-comparison-suite.sh")
+        ADD_TEST(bbr3_comparison_suite ${BASH_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/test_bbr3_comparison_suite.sh
+            ${PROJECT_SOURCE_DIR})
+    ENDIF()
+ENDIF()

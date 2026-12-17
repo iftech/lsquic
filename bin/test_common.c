@@ -1056,21 +1056,11 @@ sport_init_server (struct service_port *sport, struct lsquic_engine *engine,
 #if ECN_SUPPORTED
     on = 1;
     if (AF_INET == sa_local->sa_family)
-    {
         s = setsockopt(sockfd, IPPROTO_IP, IP_RECVTOS,
-                       CHAR_CAST &on, sizeof(on));
-        if (!s)
-            s = setsockopt(sockfd, IPPROTO_IP, IP_TOS,
-                           CHAR_CAST &on, sizeof(on));
-    }
+                                               CHAR_CAST &on, sizeof(on));
     else
-    {
         s = setsockopt(sockfd, IPPROTO_IPV6, IPV6_RECVTCLASS,
-                       CHAR_CAST &on, sizeof(on));
-        if (!s)
-            s = setsockopt(sockfd, IPPROTO_IPV6, IPV6_TCLASS,
-                           CHAR_CAST &on, sizeof(on));
-    }
+                                               CHAR_CAST &on, sizeof(on));
     if (0 != s)
     {
         saved_errno = errno;
@@ -1270,21 +1260,11 @@ sport_init_client (struct service_port *sport, struct lsquic_engine *engine,
     {
         int on = 1;
         if (AF_INET == sa_local->sa_family)
-        {
             s = setsockopt(sockfd, IPPROTO_IP, IP_RECVTOS,
-                        CHAR_CAST &on, sizeof(on));
-            if (!s)
-                s = setsockopt(sockfd, IPPROTO_IP, IP_TOS,
-                            CHAR_CAST &on, sizeof(on));
-        }
+                                                CHAR_CAST &on, sizeof(on));
         else
-        {
             s = setsockopt(sockfd, IPPROTO_IPV6, IPV6_RECVTCLASS,
-                        CHAR_CAST &on, sizeof(on));
-            if (!s)
-                s = setsockopt(sockfd, IPPROTO_IPV6, IPV6_TCLASS,
-                            CHAR_CAST &on, sizeof(on));
-        }
+                                                CHAR_CAST &on, sizeof(on));
         if (0 != s)
         {
             saved_errno = errno;
@@ -1988,7 +1968,7 @@ set_engine_option (struct lsquic_engine_settings *settings,
         }
         else if (0 == strncmp(name, "cc_algo", 7))
         {
-            settings->es_cc_algo = atoi(val);
+            settings->es_cc_algo = (enum lsquic_cc) atoi(val);
             return 0;
         }
         else if (0 == strncmp(name, "ql_bits", 7))
@@ -2172,6 +2152,11 @@ set_engine_option (struct lsquic_engine_settings *settings,
         if (0 == strncmp(name, "max_batch_size", 14))
         {
             settings->es_max_batch_size = atoi(val);
+            return 0;
+        }
+        if (0 == strncmp(name, "bbr3_loss_mode", 14))
+        {
+            settings->es_bbr3_loss_mode = atoi(val);
             return 0;
         }
         break;

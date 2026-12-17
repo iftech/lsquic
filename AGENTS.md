@@ -12,6 +12,8 @@ against the current source: the internal document describes an older code
 version, and the API reference itself warns that it may lag the public headers.
 The current source, public headers, and CMake files are authoritative.
 
+Load AGENTS-local.md if it exists.
+
 ## Repository map and architecture
 
 - `include/` contains the public API.  `include/lsquic.h` is its main entry
@@ -90,6 +92,28 @@ Follow the surrounding file and these project conventions:
   ```
 
 - Put a space between a function name and `(` in declarations and definitions.
+- At call sites, put no space between a function name and `(`.
+- For multiline function calls, choose one continuation indentation for the
+  entire argument list and keep it fixed on all subsequent lines.  Base it
+  on the longest continuation line: use the largest multiple of four spaces
+  that keeps every line at or before column 80.  This puts the longest line
+  near the right margin as a visual cue.  Apply the same fixed-margin layout
+  to continuation parameters in declarations and definitions.
+
+  ```c
+      lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz,
+                                                              QUIC_FRAME_PING);
+
+  void
+  lsquic_send_ctl_incr_pack_sz (struct lsquic_send_ctl *ctl,
+                                      struct lsquic_packet_out *packet, int delta,
+                                      enum quic_frame_type frame_type);
+  ```
+
+- Keep code and code comments ASCII-only.  Treat a non-ASCII exception as
+  unusual and document why it is necessary.
+- Cite Internet-Drafts as `[draft-name], Section N` and RFCs as `[RFC N],
+  Section N`; do not use a generic draft reference or a section symbol.
 - Use snake_case.  Non-static functions begin with `lsquic_`.  Function names
   normally consist of a module name followed by a verb; otherwise begin with
   a verb.  Do not begin static function names with an underscore.
@@ -108,6 +132,8 @@ Follow the surrounding file and these project conventions:
 - Use uppercase hexadecimal digits.
 - Avoid ternary expressions unless the whole expression fits clearly on one
   line.
+- Parenthesize bitwise subexpressions when used with logical operators or
+  comparisons, even when operator precedence makes them unambiguous.
 - Prefer an explicit `else` when both branches return.  This is the opposite
   of the convention commonly called `no-else-return`; the alternative without
   `else` is also described as an early-return or guard-clause style.  Write:
@@ -238,6 +264,9 @@ build target or `ctest -j1`.
   or API usage changes.
 - Update `docs/internals.rst` when an internal invariant, data flow, or
   major structure changes.
+- Keep the internals document focused on important, subtle, and non-obvious
+  architectural behavior.  Do not document routine implementation details
+  that are clear from the code.
 - When documentation changes and Sphinx plus its theme are installed, build it
   with `cmake --build <build-dir> --target docs` and fix warnings introduced by
   the change.

@@ -769,6 +769,11 @@ is pretty generic: varints of any size are supported.
 ``hqfi_flags`` and ``hqfi_state`` contain information needed to resume
 parsing the frame header, as only partial data may have arrived.
 
+QPACK blocking pauses stream consumption until decoding can resume.  Each
+stream retains at most one decoder context until completion or cancellation,
+including cancellation during destruction.  Errors remain readable, but
+neither buffered data nor QPACK updates may restart decoding after an error.
+
 ``hqfi_hist_buf`` and ``hqfi_hist_idx`` are used to record the last few
 incoming headers. This information is used to check for validity, as
 some sequences of HTTP/3 frames are invalid.
@@ -818,6 +823,13 @@ The application can shut down the two directions at different times.
 
 Incoming data is stored in ``data_in``. Outgoing data is packetized
 immediately or buffered in ``sm_buf``.
+
+When a stream shuts down reads with buffered data, the connection queues
+it on ``service_streams`` with ``SMQF_DRAIN_READ``.  After callbacks
+return, stream servicing discards contiguous input and credits those
+bytes to connection flow control.  Data beyond a gap continues to count
+against the connection window until the gap is filled or receive-side
+accounting is finalized.
 
 HTTP/3 frames that are being actively written are on the ``sm_hq_frames``
 list.
@@ -1007,6 +1019,13 @@ The fact that this frame type has been written is added to
 ``po_frame_types`` and the STREAM frame location, type, and size are
 recorded. This information is necessary to be able to elide the frame
 from the packet in case the stream is reset.
+
+On receipt of STOP_SENDING, an IETF QUIC stream in Ready, Send, or Data
+Sent queues RESET_STREAM before calling the application's reset callback
+or eliding STREAM frames.  A queued FIN can still be elided.  Keeping the
+reset pending holds the stream alive until the connection can write its
+final size from ``tosend_off``.  Bytes still in the stream's write buffer
+have not advanced this offset.
 
 ``PO_STREAM_END`` is set if the STREAM frame extends to the end of the
 packet. This is done to prevent this packet from being used again to
@@ -1293,6 +1312,29 @@ the number of bytes to skip for type, for example:
     }
 
 
+Triggering Frame Type in CONNECTION_CLOSE
+------------------------------------------
+
+LSQUIC writes zero in the Frame Type field of IETF QUIC transport
+``CONNECTION_CLOSE`` frames.  `RFC 9000, Section 19.19`_ defines zero for
+an unknown triggering frame type.  The transport error code and any reason
+phrase provide a starting point for diagnosing the error.
+
+`PR #688`_ was closed because its additional diagnostic required decoding
+the wire type again before dispatch and setting and clearing connection
+state for every received frame.  The full connection dispatches on
+``enum quic_frame_type``.  The IETF parser handles the varint encoding
+and already classifies one-byte types with a table lookup.
+
+If a concrete debugging or interoperability need warrants revisiting this
+decision, have the IETF parser recover the exact wire type on the relevant
+error path while the frame bytes are available.  Use zero when the type
+cannot be decoded, such as when the varint is truncated.
+
+.. _RFC 9000, Section 19.19: https://www.rfc-editor.org/rfc/rfc9000.html#section-19.19
+.. _PR #688: https://github.com/litespeedtech/lsquic/pull/688
+
+
 Mini vs Full Connections
 ************************
 
@@ -1304,6 +1346,12 @@ connection allocates a much smaller amount of memory. This protects the
 server from a potential DoS attack. The mini connection's job is to get
 the handshake to succeed, after which the connection is
 `promoted <#connection-promotion>`__.
+
+In gQUIC, a stateless reject (``SREJ``) lets the server discard the first
+client hello.  The reply carries a fresh connection ID in the ``RCID`` tag.
+The LSQUIC client generates its own fresh ID when it restarts the handshake
+and resets the handshake stream offsets.  The next client hello therefore
+starts at offset zero and can be processed by a new mini connection.
 
 Mini/Full Differences
 =====================
@@ -1477,6 +1525,12 @@ crypto_stream_if
 A set of functions to drive reading and writing CRYPTO frames to move
 the handshake along is specified. It is passed to the crypto session.
 After promotion, the full connection installs its own function pointers.
+
+The mini connection reads directly from the incoming packet when possible.
+Retransmission can change CRYPTO frame boundaries, so the read offset for
+each encryption level determines which bytes TLS still needs. A read can
+also cover bytes in a stashed frame. Once it covers the whole frame, the
+mini connection releases the packet reference and the frame's stash budget.
 
 imico_read_chlo_size
 --------------------
@@ -1656,6 +1710,11 @@ packets received since the last ACK was sent.
 
 This counter is used to decide whether an ACK should be sent (or, more
 precisely, queued to be sent) immediately or whether to wait.
+
+The gQUIC receiver uses ``GQUIC_FRAME_ACKABLE_MASK`` to decide which packets
+increment this counter.  The sender uses ``GQUIC_FRAME_RETRANSMITTABLE_MASK``
+for loss recovery.  For example, PING appears in both masks, while
+CONNECTION_CLOSE appears only in the retransmission mask.
 
 fc_n_delayed_streams
 --------------------
@@ -2210,8 +2269,20 @@ value gets modified by peer's ACK_FREQUENCY frames.
 ifc_ecn_counts_in
 -----------------
 
-Incoming ECN counts in each of the Packet Number Spaces.  These counts
-are used to generate ACK frames.
+Incoming ECN counts in each of the Packet Number Spaces.  Once an ECN
+marking has been counted in a Packet Number Space, every subsequent ACK
+frame in that space includes these counts, even after the peer stops
+marking packets.  A peer may mark only a few packets until it validates
+ECN; it fails validation if an ACK that newly acknowledges them omits the
+counts.  The mini connection reports its counts the same way.
+
+Reporting is independent of whether this endpoint marks its outgoing
+packets.  Disabling outgoing ECN therefore does not suppress feedback for
+the peer's direction.  Received CE also requests an immediate ACK
+independently of outgoing ECN.  The RTO-specific forced report of wrong
+counts zeroes the application-space counts and is consumed once on an
+application-space ACK.  Later ACKs report the counts again after new
+markings arrive.
 
 ifc_max_req_id
 --------------
@@ -2281,11 +2352,6 @@ List of timestamps for the generated SCIDs.
 
 This list is used in the SCID rate-limiting mechanism.
 
-
-ifc_incoming_ecn
-----------------
-
-History indicating presence of ECN markings on most recent incoming packets.
 
 ifc_cur_path_id
 ---------------
@@ -2398,12 +2464,6 @@ information:
 -   Outgoing path challenges.  See `Sending Path Challenges`_.
 
 -   Incoming path challenge.
-
--   Received and sent wire bytes.  On an unvalidated path, PATH_CHALLENGE
-    and PATH_RESPONSE padding must fit within three times the received bytes,
-    after accounting for sent and queued packets on that path, including
-    headers and authentication tags.  Padding is omitted if 1200 bytes cannot
-    fit and limited to the remaining budget otherwise.
 
 -   Spin bit (``cop_max_packno``, ``cop_spin_bit``, and ``COP_SPIN_BIT``).
 
@@ -2569,7 +2629,8 @@ The first part of the path-switching logic is in ``process_regular_packet()``:
         {
             if (conn->ifc_cur_path_id != packet_in->pi_path_id)
             {
-                if (0 != on_new_or_unconfirmed_path(conn, packet_in))
+                if (0 != on_new_or_unconfirmed_path(conn, packet_in,
+                                                            packet_size))
                 {
                     LSQ_DEBUG("path %hhu invalid, cancel any path response "
                         "on it", packet_in->pi_path_id);
@@ -2589,6 +2650,33 @@ scheduled.
 If more than one packet received on the new path contain non-probing frames,
 the current path is switched: it is assumed that the path change is due to
 NAT rebinding.
+
+A retired non-current slot may be reclaimed.  An uninitialized, unvalidated
+non-current slot may also be reused for an unrecognized address.  A server candidate's expiration deadline begins when
+the path is initialized and is not extended by additional traffic.  Expiration
+cancels its probe work, releases an exclusively owned destination CID, and
+wipes the slot without disturbing shared CIDs.  Delayed, unmatched
+PATH_RESPONSE frames are ignored.
+
+**Probe credit on server candidate paths**
+
+An unvalidated server path enforces the three-to-one amplification limit with
+per-path construction credit.  Each accepted, nonduplicate packet contributes
+three times its encrypted packet size.  For a coalesced datagram, credit is
+based on the constituent packet sizes, not the full datagram size repeated for
+each packet.
+
+Constructing PATH_RESPONSE and PATH_CHALLENGE packets consumes their complete
+wire cost, including headers, authentication tags, frames, and padding.
+Queued packets remain charged if sending fails or they are discarded, while a
+replacement consumes credit again.  This conservative accounting keeps
+scheduled output within the limit without send-time bookkeeping.
+
+When credit permits, a challenge is padded to the path's packet size;
+otherwise, it is padded to 1,200 bytes if possible.  A response to the smaller
+challenge validates only the address and schedules a fresh full-size challenge
+to validate the configured packet size.  This bookkeeping relies on an
+unvalidated server path having only one outgoing challenge.
 
 Client
 ------
@@ -2634,11 +2722,17 @@ a new challenge is generated, the PATH_CHALLENGE is written to the
 packet, and the packet is scheduled.  All this happens in the
 ``generate_path_chal_frame()`` function.
 
+When probing the preferred address, the client pads its first datagram to
+the initial UDP payload size selected for the new path.  See
+`RFC 9000, Section 8.2.1
+<https://www.rfc-editor.org/rfc/rfc9000#section-8.2.1>`__.
+
 ::
 
     need = conn->ifc_conn.cn_pf->pf_path_chal_frame_size();
-    packet_out = get_writeable_packet_on_path(conn, need, &copath->cop_path, 1);
+    ret = get_path_probe_packet(conn, path_id, need);
     /* --- 8< --- some code elided... */
+    packet_out = ret.packet_out;
     w = conn->ifc_conn.cn_pf->pf_gen_path_chal_frame(
             packet_out->po_data + packet_out->po_data_sz,
             lsquic_packet_out_avail(packet_out),
@@ -2650,7 +2744,8 @@ packet, and the packet is scheduled.  All this happens in the
 If the path response is not received before a timeout, another path challenge
 is sent, up to the number of elements in ``cop_path_chals``.  The timeout
 uses exponential back-off; it is not based on RTT, because the RTT of the
-new path is unknown.  Unvalidated paths use the same retry budget.  Once
+new path is unknown.  Client paths still being validated use the same retry
+budget.  Once
 that budget is exhausted, a non-current path is reclaimed and its destination
 CID is queued for retirement unless another path still uses it or its DCE
 has already been retired.  The current path is retained.
@@ -2931,8 +3026,13 @@ returns the packet* after it tries to send it.
 If the packet was sent successfully, it is returned via the
 ``ci_packet_sent`` call, after which it is appended to the Unacked Queue.
 If the packet could not be sent, ``ci_packet_not_sent()`` is called, at
-which point it is prepended back to the Schedule Queue to be tried
-later.
+which point it is prepended to the Scheduled Queue. An ordinary retry
+reuses the cached ciphertext, including its header bits. While the packet
+holds that buffer (``PO_ENCRYPTED``), frame writers must use another
+packet. If retry preparation must change the wire contents, for example to
+remove a reset stream's frames, assign a new packet number, or add Initial
+padding, it returns the encrypted buffer before the edit. The engine then
+encrypts the updated packet on the next send attempt.
 
 There are two ways to get off the Unacked Queue: being acknowledged or
 being lost. When a packet is acknowledged, it is destroyed. On the other
@@ -3028,6 +3128,15 @@ sometimes by a significant factor (when lots of data is being sent).
 This makes some of the code-level optimizations, such as the use of
 ``__builtin_prefetch``, an overkill.
 
+When an ACK advances the largest acknowledged packet number and newly
+acknowledges ECT(0) or ECT(1) packets, omitting ECN counters fails ECN
+validation.  The Send Controller disables outgoing ECN marking and notifies
+the congestion controller through ``cci_ecn()`` when available.  The largest
+ACK is tracked separately for each packet number space, including ACKs of
+non-ECT packets, so duplicate and reordered ACKs cannot trigger this
+missing-counter failure.  An ACK of only non-ECT packets does not fail this
+check.  See RFC 9000, Section 13.4.2.1.
+
 Loss Records
 ============
 
@@ -3040,11 +3149,21 @@ real packet can move from the Unacked Queue to the Lost Queue to the
 Scheduled Queue and back to the Unacked Queue; its loss records live
 only on the Unacked Queue.
 
+Loss records retain the original transmission's ECN codepoint, including
+provisional TLP records.  Late ACKs therefore validate ECN using the same
+marking as an ACK received before the packet moved to the Lost Queue.
+
 We need loss records to be able to handle late acknowledgements -- those
 that acknowledge a packet *after* it has been deemed lost. When an
 acknowledgment for any of the packet numbers associated with this packet
 comes in, the packet is acknowledged and the whole loss chain is
-destroyed.
+destroyed, except for unresolved tail-loss-probe records.  A TLP record
+retains the original transmission's bandwidth-sampler state, without
+counting it in flight again.  An ACK of that original packet consumes the
+state normally.  An ACK of another transmission detaches the unresolved
+record from the chain and leaves it in the Unacked Queue until its own ACK,
+confirmed loss, or explicit discard.  Confirmed detached records can be
+freed immediately; linked records remain available for late ACK handling.
 
 Poisoned Packets
 ================
@@ -3098,28 +3217,264 @@ warning is there.
 Loss Detection and Retransmission
 =================================
 
-The loss detection and retransmission logic in the Send Controller was
-taken from the Chromium code in the fall of 2016, in the beginning of
-the lsquic project. This logic has not changed much since then -- only
-some bugs have been fixed here and there. The code bears no resemblance
-to what is described in the QUIC Recovery Internet Draft. Instead, `the
-much earlier
-document <https://tools.ietf.org/html/draft-iyengar-quic-loss-recovery-01>`__,
-describing gQUIC, could be looked to for reference.
+LSQUIC's loss recovery originated in Chromium's gQUIC implementation in
+2016, before the IETF QUIC recovery specification.  The contemporary
+description of gQUIC's loss detection algorithm, including its reordering
+threshold and loss detection alarm, is in
+`[draft-iyengar-quic-loss-recovery-01], Section 3`_.
+
+.. _[draft-iyengar-quic-loss-recovery-01], Section 3: https://datatracker.ietf.org/doc/html/draft-iyengar-quic-loss-recovery-01#section-3
+
+The Send Controller uses packet-number distance as one signal of loss.
+When the largest acknowledged packet number exceeds an outstanding packet's
+number by more than the reordering threshold, the controller declares the
+older packet lost.  A single ACK can establish that distance.  Receiving
+the same ACK repeatedly does not increase it.
 
 Congestions Controllers
 =======================
 
-The Send Controller has a choice of two congestion controllers: Cubic
-and BBRv1. The latter was translated from Chromium into C. BBRv1 does
-not work well for very small RTTs.
+The Send Controller has a choice of four congestion controllers: Cubic,
+BBRv1, BBR-Copilot, and BBRv3.  BBRv1 was translated from Chromium into C.
 
-To cope with that, lsquic puts the Send Controller into the "adaptive CC"
-mode by default. The CC is selected after RTT is determined: below a
-certain threshold (configurable; 1.5 ms by default), Cubic is used.
-Until Cubic or BBRv1 is selected, *both* CC controllers are used --
-because we won't have the necessary state to instantiate a controller
-when the decision is made.
+BBRv1 is the default.  The engine setting ``es_cc_algo`` selects the
+controller when the Send Controller is initialized: 0 uses the default,
+1 selects Cubic, 2 selects BBRv1, 4 selects BBR-Copilot, and 5 selects BBRv3.
+Value 3 is invalid.  Only the selected controller is initialized, and its
+state occupies a union in
+the Send Controller.  The controller remains selected for the lifetime
+of the connection, regardless of RTT, unless it is changed using
+``LSQCP_CC_ALGO``.
+
+BBR-Copilot is a BBRv1 variant that must be selected explicitly.  When
+it probes for bandwidth but the
+application is idle, the Send Controller fills the congestion window
+with padded PING packets marked ``PO_BW_PROBE_FILL``.  At the end of a
+full connection tick, ``lsquic_send_ctl_maybe_app_limited()`` asks
+``cci_bw_probe_fill_wanted()`` once using the tick timestamp and, while
+sending is allowed, obtains fill packets from a connection callback.
+Send permission is checked for each packet.  The callback is ``NULL``
+before the handshake is done or while the connection is closing.  Only
+BBR-Copilot wants fill, and only while its pacing gain is above 1.0 and
+STREAM or DATAGRAM data was sent within the last second.
+
+Lost fill probes are discarded like MTU probes: their in-flight accounting
+and sampler state are released without recording a congestion loss or
+triggering congestion recovery.  They are never retransmitted.
+
+Switching away from BBR-Copilot cancels any scheduled fill probes.  Probes
+already sent remain tracked until they are acknowledged or discarded.
+
+BBRv1 and BBR-Copilot track the last packet sent during ProbeRTT so that a
+switch to Copilot preserves the sampling boundary.  When Copilot is
+enabled with ProbeRTT protection pending, outstanding sampler entries are
+marked app-limited as well.  Plain BBR does not use this protection to
+classify its own samples.
+
+Switches between BBRv1 and BBR-Copilot preserve controller state.  Other
+controller changes initialize fresh state and clear idle-notification
+bookkeeping.  On entry to BBRv3, its cumulative lost-byte counter and round
+baseline are seeded from the retained sampler, since outstanding packets
+keep their P.lost snapshots.  BBRv3 uses the engine's loss profile on entry;
+an override survives path-change reinitialization, but not switching away
+and back.  Selecting the current controller changes nothing.
+
+Migration binds the new active path before repathing queued packets and
+reinitializing congestion control, so MTU-derived windows and pacing use
+the new path's packet size.  Optimistic NAT rebinding retains the old path's
+MTU, RTT, and controller state.
+
+BBRv3 preserves the last sent packet number across migration because the
+Send Controller retains outstanding packets.  The first delivery ACK starts
+a fresh round bounded by that number; further ACKs from the retained flight
+do not create extra rounds or prematurely trigger Startup's plateau exit.
+The path model and round counter still start fresh.
+
+ACK callbacks run before the sampler consumes per-packet state, allowing
+Copilot to inspect its ProbeRTT sampling boundary.  Loss callbacks run
+before the sampler releases that state, allowing BBRv3 to inspect P.lost.
+The sampler accounts ACKed bytes using the packet size captured at send time.
+This also handles provisional loss records, which retain a sampler snapshot
+but have no path or payload from which to reconstruct the packet's wire size.
+Fill probes are sampled, as are DATAGRAM packets, but discarding fill
+does not increment either the sampler's or BBRv3's congestion-loss counter.
+
+Packet pacing uses microsecond scheduling timestamps, but the Send Controller
+retains the fractional part of each packet's transmission interval in Q16
+microseconds.  Discarding that fraction on every packet would bias the sending
+rate upward, consuming BBR's pacing margin or producing a zero interval at
+high rates.  The fractional remainder belongs to the pacer state, so scheduling
+rollback restores it together with the next-send timestamp.  Rate changes
+preserve the remainder, which represents time rather than bytes.
+
+BBRv3 is selected explicitly with ``es_cc_algo = LSQUIC_CC_BBR3``.  It consumes
+the bandwidth sampler's per-packet delivery signals.  RTT state is updated once
+per ACK using the minimum valid RTT sample, so additional samples in the
+same ACK cannot clear a
+ProbeRTT expiration. During active delivery, ProbeRTT waits for both its
+timer and a packet-timed round. An application-limited restart with an
+empty flight can exit after the timer expires, restoring the congestion
+window before transmission even if no round completed during the idle
+period.  BBRv3 implements the optional ``cci_restart_from_idle`` callback,
+which the Send Controller invokes before pacing or dequeuing a
+retransmittable or DATAGRAM packet when the congestion-controlled flight
+is empty and the bandwidth sampler is application-limited.  The Send Controller latches this notification until
+a congestion-controlled packet is sent or all scheduled data is cancelled,
+including when a late ACK cancels the last queued retransmission.
+Separate idle counters include DATAGRAM and fill probes without changing
+retransmission policy.  Frame writers pass the frame type together with
+the added byte count to ``lsquic_send_ctl_incr_pack_sz()``.  This operation
+sets the frame bit and refreshes scheduled membership for data and control
+frames alike.  STREAM elision and regeneration stripping also refresh
+membership; removing a packet's last eligible frame rearms idle restart when
+no eligible scheduled or in-flight packets remain.  Immediate
+STREAM and DATAGRAM packet acquisition reports application-data intent
+before checking the window or scheduling an empty packet, so restart can
+restore the window and refresh pacing first.  Failed acquisition or frame
+construction rearms the notification if no queued or in-flight data remains.
+CUBIC
+and BBRv1 keep their existing
+ACK-time ``cci_was_quiet`` notifications, independent of optional bandwidth
+sampling; BBRv3 leaves that callback unset.
+
+The optional ``cci_should_mark_app_limited`` query supplies controller
+sampling policy.  BBRv3 uses it to mark ProbeRTT packets before the sampler
+records their state, including the first packet of that phase.  The Send
+Controller also records whether each sampled packet fills or exceeds
+the congestion window for controllers with this sampling-policy callback;
+other sampler users receive zero without an extra cwnd query.  These sampling
+and idle notifications dispatch through the congestion-control interface
+without testing the controller's identity.
+
+BBRv3 bounds the data in flight by the loss rate each probe caused. A lost
+packet sent during ProbeBW_UP is judged by the data lost since it was sent,
+C.lost - P.lost, against the data in flight when it was sent. Unlike the
+draft, which also counts data sent during ProbeBW_REFILL, LSQUIC judges only
+the probe's own packets: BBRv3 records the range of packet numbers sent in
+ProbeBW_UP. At a random loss rate near the loss threshold, REFILL losses
+would otherwise end every probe before it measured capacity. P.lost is
+the bandwidth sampler's lost-bytes count, recorded in the packet's sampler
+state; BBRv3 keeps its own C.lost equal to that count by counting the same
+packets by the same size, and carries it across ``cci_reinit()``, since
+the sampler is not reset. This relies on the Send Controller calling
+``cci_lost()`` before ``lsquic_bw_sampler_packet_lost()``, which frees the
+per-packet state. The verdict is applied on the next ACK, so losses
+declared by RTO are handled the same way.  A TLP expiration carries the
+internal ``PLR_PROBE`` reason: existing retransmission queues are retained,
+but a provisional loss record retains the old sampler state without counting
+lost bytes, and BBRv3 does not treat the probe as congestion.  Packet-threshold,
+sent-time, early-retransmit, and RTO decisions also examine these records.
+Confirmation uses ``PLR_LOSS`` exactly once, before releasing the retained
+state, without queuing another retransmission or decrementing flight again.
+Confirmation does not trigger a generic ``cci_loss()`` event or a pacing
+cutback.  BBRv1 and BBR-Copilot ignore per-packet loss notifications for these
+records, preserving their recovery behavior for a tail repaired by a probe;
+BBRv3 and the sampler still account the confirmed lost bytes.
+If a TLP record cannot be allocated, the original remains in flight for a
+later retry.  Explicit cancellation and teardown release retained state
+without counting congestion loss.
+
+On RTO, BBRv3 saves the congestion window and reduces it to the minimum pipe
+(four SMSS), rather than the draft's current inflight plus one SMSS.
+Outside ProbeRTT it restores that window when an ACK newly acknowledges data.
+ProbeRTT only caps cwnd, so an RTO there keeps the minimum window until exit.
+LSQUIC does not provide a reliable timeout-recovery exit notification, so
+duplicate ACKs keep the reduced window.  Delivery accounting uses the
+sampler's packet eligibility:
+retransmittable frames, DATAGRAM, or bandwidth-fill probes.  ACK-only packets
+do not advance delivery totals, packet rounds, or ACK-aggregation credit and
+cannot restore the RTO window.  Late acknowledgments of data still count even
+when the original packet's sampler state has already been released.
+
+During ProbeBW_UP, LSQUIC allows the measured ACK-aggregation budget, capped
+at one send quantum, above the long-term inflight cap. This extension lets
+a probe replace an ACK burst even when a previous loss established a small
+cap; otherwise, random loss can repeatedly stop probes before they recover
+capacity. The normal BDP-based window target still applies. The allowance
+itself is not granted in other phases: the ACK that moves UP to DOWN, on a
+loss verdict or a bandwidth plateau, removes it and clamps the window.
+
+After a loss-limited UP, the following UP is precautionary: it moves to DOWN
+as soon as current inflight reaches the loss-derived long-term cap, rather
+than holding that known-risky level for a full round trip.  If feedback for
+that short probe is clean, LSQUIC enters REFILL immediately instead of
+CRUISE, allowing a normal UP probe to follow.  Loss or CE during either probe
+prevents this acceleration path.
+
+The allowance has no lasting effect.  ACKs for flights sent under it do not
+raise the long-term inflight cap; only the dedicated ProbeBW_UP probing
+algorithm can do that.  The ACK that ends UP removes the allowance, and all
+following phases, including CRUISE and ProbeRTT, enforce the original or
+dedicated-probe-adjusted cap.  A window saved on entry to ProbeRTT from UP
+may include the allowance; if ProbeRTT ends while the connection is idle,
+that window is restored and then trimmed to the CRUISE cap by the next ACK.
+The loss threshold and short-term bandwidth and inflight bounds are
+unchanged.
+
+The remaining model differences and the known limitation of comparing packet
+numbers across IETF QUIC spaces are recorded in :doc:`bbrv3-deviations`.
+
+Outside bandwidth probing, the draft lowers the short-term bandwidth and
+inflight bounds after every round with a loss, to the larger of the
+round's latest delivery signal and beta times the bound. Under random
+loss, the latest signals fall a little short of the bounds that produced
+them: part of each flight is lost, and the bandwidth is measured at the
+bounded pacing rate. The bounds therefore ratchet down until the next
+probe resets them. The regular profile keeps this draft behavior. The
+medium- and high-loss profiles lower both bounds only when the round's
+loss rate, the bytes declared lost divided by the bytes lost or
+acknowledged since the round started, exceeds their LossThresh. BBRv3
+records C.lost and the total acknowledged bytes at each round start, and
+re-seeds the C.lost snapshot on ``cci_reinit()``. Resetting congestion
+signals on entry to DOWN also resets both snapshots, so losses from the
+preceding UP interval cannot inflate the new interval's loss rate.
+
+Below LossThresh, ML and HL still reduce the short-term inflight bound
+after a lossy round if smoothed RTT exceeds min_rtt by more than one
+eighth. This is a queueing heuristic: it preserves the bandwidth estimate
+while limiting excess flight, using the same latest-delivery floor and
+beta as the normal inflight reduction. Delay without loss does not lower
+either bound, and bandwidth-probing phases remain exempt.  Only per-packet
+losses that contribute sampler-accounted bytes mark the round lossy.
+BBRv3 ignores the generic ``cci_loss()`` notification because it can also
+report losses of excluded packets, such as ACK-only packets.
+Validated ECN feedback has a separate ``cci_ecn()`` notification and is
+not subject to the random-loss thresholds.  New CE feedback can cut the
+current window and effective bandwidth by 30% once per recovery flight,
+respecting the minimum window and any stronger existing bounds.  During
+ProbeRTT or while post-RTO window restoration is pending, CE applies the
+cutback to the larger of the current and saved windows.  This lets the
+temporary drain end with a window that still reflects the CE signal.  The CE
+bandwidth bound is separate from the packet-loss bound; it does not include
+the current phase's pacing gain.  DOWN may pace below this bound while
+draining, without carrying that gain into later CE reductions or CRUISE.
+Feedback for packets sent beyond the saved cutback boundary permits another
+reduction.  Startup enters Drain, ProbeBW restarts DOWN, and ProbeRTT keeps
+its timer.
+
+Every new CE report also records the last sent packet, including reports
+that do not cause another cutback.  CE bounds are released when validated
+feedback with no new CE newly acknowledges a packet beyond this later
+boundary.  Duplicate ACKs, idle time, REFILL, and saved-window restoration
+cannot clear them.  Missing ECN counters are not evidence of clean recovery;
+when their absence fails ECN validation, the Send Controller disables ECN.
+The callback also reports ECN being disabled, possibly outside ACK processing:
+fresh delivery beyond the boundary may then end CE recovery without counters,
+including delivery on the ACK that disables ECN.
+A controller reset clears all CE state.  Releasing CE bounds preserves
+independent packet-loss bounds and lets normal window growth resume;
+it does not restore the pre-CE window.  On mixed feedback, packet-loss
+adaptation runs before DOWN resets its round signals.  The bandwidth model
+uses the minimum of the loss and CE bounds, so one ACK does not multiply
+their reductions together.  The measured maximum-bandwidth filter is not
+directly reduced by CE.  CUBIC and BBRv1 retain the loss-event fallback.
+
+Startup and ProbeBW_UP use the same bandwidth plateau target: three
+rounds for regular mode and ML, six for HL. The first UP round can still
+report pre-probe rates, so shortening the plateau to two rounds can end
+the probe before it observes enough growth to continue after a capacity
+increase. The existing exception for a sender limited by its long-term
+inflight cap still lets UP continue while it raises that cap.
 
 Buffered Packet Handling
 ========================

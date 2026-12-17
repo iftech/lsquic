@@ -1,3 +1,96 @@
+2026-12-08
+    - 4.13.0
+    - [API] Remove IETF QUIC Draft-27 support (#746).  Rebuild applications
+      against the new headers and regenerate stored numeric QUIC version
+      values and masks because later enum entries have been renumbered.
+    - [FIX] Encode Retry packets with the QUIC v2 packet type so clients
+      can recognize them and return the address-validation token (#748).
+    - [FIX] Stop HTTP/3 reads when frame filtering fails so buffered
+      stream data cannot stall the event loop.
+    - [FIX] Reject incomplete HTTP/3 control-frame fields without
+      consuming bytes from the next frame (#747).
+    - [FIX] Apply BBRv3 ECN reductions to the congestion window saved
+      for recovery during ProbeRTT and after a retransmission timeout
+      (#751).
+    - [FIX] Start CUBIC epochs from the current congestion window,
+      preserving timeout backoff and avoiding window drops after idle
+      periods (#752).
+    - [FIX] Honor custom include directories in the installed CMake
+      package configuration.
+    - [DOCS] Move the developer and fuzzing guides into the Sphinx
+      documentation.
+
+2026-11-27
+    - 4.12.1
+    - [FIX] Prevent oversized ACK-range merges in the compact receive
+      history (GHSA-q722-vjxp-8wwg).
+    - [FIX] Include version information in server transport parameters
+      when a client connects directly with QUIC v2.
+    - [FIX] Account for the Retry token when resizing Initial packets so
+      retransmissions fit the path MTU (#732).
+    - [FIX] Pad the first probe to the server's preferred address so a
+      single successful probe can validate the path MTU (#733).
+    - [FIX] Enforce the server's anti-amplification limit when queuing
+      path probes, including padding on PATH_RESPONSE packets
+      (GHSA-hgqg-pxfp-29g6).
+    - [FIX] Reclaim expired candidate paths and prevent reused path slots
+      from retaining stale validation state (GHSA-453c-qxm5-97cv).
+    - [FIX] Reject RETIRE_CONNECTION_ID frames in 0-RTT packets (#734).
+    - [FIX] Preserve queued frames across send retries when an encrypted
+      packet remains unsent.
+    - [FIX] Send RESET_STREAM when STOP_SENDING discards a queued FIN,
+      even if the application closes the stream from its reset callback.
+    - [FIX] Return connection flow-control credit as stream data is
+      discarded after read shutdown so other streams can keep receiving.
+    - [FIX] Prevent callbacks from rescheduling a connection during
+      destruction (#740).
+
+2026-11-21
+    - 4.12.0
+    - [FEATURE] Add opt-in BBR-Copilot for bandwidth estimation on
+      application-limited connections (#714).
+    - [FEATURE] Add opt-in BBRv3 with regular, medium-loss, and high-loss
+      profiles.  BBRv1 remains the default congestion controller.
+    - [API] Add enum lsquic_cc and per-connection parameters for switching
+      congestion controllers and selecting the BBRv3 loss profile.
+      The layout of lsquic_engine_settings changed.  Rebuild applications
+      against the new headers.
+    - [EXAMPLES] Add constant-rate transfer tools, including CBR client
+      test support on Windows and macOS (#715).
+    - [FIX] Use the correct send timestamp for RTT sampling when an ACK
+      covers both an original packet and its retransmission (#720).
+    - [FIX] Include the HTTP/3 QPACK and path validation fixes from 4.11.2.
+
+2026-11-15
+    - 4.11.2
+    - [FIX] Stop reading HTTP/3 streams while headers are blocked on QPACK,
+      and reject truncated header blocks safely (GHSA-5vg5-79mr-8863).
+    - [FIX] Preserve validated paths when the path table is full, preventing
+      undecryptable packets from redirecting queued traffic
+      (GHSA-fg6p-g89q-65wr).
+
+2026-10-27
+    - 4.11.1
+    - [FIX] Correct ACK-range merging and IETF ACK truncation, preventing
+      acknowledged packets from being lost or ECN validation from failing.
+    - [FIX] Sample client and server programs no longer mark Not-ECT packets
+      as ECT(1) when ECN reception is enabled.
+
+2026-10-25
+    - 4.11.0
+    - [API] Remove adaptive congestion control and its public RTT threshold
+      setting.  BBRv1 is now the default congestion controller; Cubic remains
+      available when explicitly selected.
+    - [FIX] BBR: calculate ACK aggregation in bytes, restoring ACK aggregation
+      compensation and upload throughput.
+    - [FIX] Preserve a zero application close error code (#706).
+    - [FIX] Check for a stream write reset before pending HTTP/3 headers
+      (#711).
+    - [FIX] Support multi-tick, multi-packet ClientHellos (#710).
+    - [API] Permit keepalive PINGs when no streams are open (#699).
+    - [FIX] Use PROTOCOL_VIOLATION for frames illegal at their encryption
+      level (#697).
+
 2026-10-17
     - 4.10.2
     - [FIX] Prevent HTTP/3 response stalls and DATA writes while headers are

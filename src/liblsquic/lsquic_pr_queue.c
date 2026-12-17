@@ -365,7 +365,7 @@ lsquic_prq_new_req (struct pr_queue *prq, enum packet_req_type type,
         version = lsquic_tag2ver(ver_tag);
     }
     else /* Got to set it to something sensible... */
-        version = LSQVER_ID27;
+        version = LSQVER_ID29;
 
     lsquic_scid_from_packet_in(packet_in, &scid);
     return lsquic_prq_new_req_ext(prq, type, flags, version,
@@ -679,6 +679,7 @@ const char *const lsquic_preqt2str[] =
 {
     [PACKET_REQ_VERNEG] = "version negotiation",
     [PACKET_REQ_PUBRES] = "stateless reset",
+    [PACKET_REQ_RETRY] = "stateless retry",
 };
 
 
