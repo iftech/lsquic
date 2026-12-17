@@ -1853,8 +1853,7 @@ int lsquic_stream_shutdown(lsquic_stream_t *s, int how);
  * Return 0 on success (including an already closed stream), or -1 with
  * errno set to EINVAL if the code exceeds 62 bits (32 bits in gQUIC).
  */
-int
-lsquic_stream_reset (lsquic_stream_t *s, uint64_t error_code);
+int lsquic_stream_reset(lsquic_stream_t *s, uint64_t error_code);
 
 int lsquic_stream_close(lsquic_stream_t *s);
 

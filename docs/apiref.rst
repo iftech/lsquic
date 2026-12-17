@@ -1396,9 +1396,9 @@ the engine to communicate with the user code:
         always 2; in IETF QUIC, `how` is either 0 or 1 because one can reset
         just one direction in IETF QUIC.
 
-        This callback is optional.  The reset error can still be collected
-        during next "on read" or "on write" event.  To obtain the peer's
-        error code, call :func:`lsquic_stream_peer_reset_code` in this callback.
+        This callback is optional.  A subsequent read or write can report
+        the reset, but only :func:`lsquic_stream_peer_reset_code` inside
+        this callback provides the peer's application error code.
 
     .. member:: void (*on_hsk_done)(lsquic_conn_t *c, enum lsquic_hsk_status s)
 
@@ -1792,7 +1792,8 @@ for both reading and writing,
     code is used for RESET_STREAM on the send side and STOP_SENDING on the
     receive side.  After sending FIN, only STOP_SENDING is needed if the
     peer is still sending.  A direction already shut down keeps its original
-    code.  gQUIC uses a single RST_STREAM.
+    code.  gQUIC uses a single RST_STREAM, including when the application
+    stops reading after sending FIN.
 
     Return 0 on success, including repeated calls on a closed stream.
     Return -1 and set errno to EINVAL if the code exceeds 62 bits in IETF

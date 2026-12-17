@@ -155,6 +155,9 @@ stream_write_buf (struct lsquic_stream *stream, const void *buf, size_t sz);
 static void
 stream_reset (struct lsquic_stream *, uint64_t error_code, int do_close);
 
+static int
+stream_is_outgoing_unidir (const struct lsquic_stream *);
+
 static size_t
 active_hq_frame_sizes (const struct lsquic_stream *);
 
@@ -465,7 +468,7 @@ lsquic_stream_new (lsquic_stream_id_t id,
     if (ctor_flags & SCF_IETF)
     {
         cfcw = &conn_pub->cfcw;
-        stream->sm_stop_sending_code = HEC_NO_ERROR;
+        stream->sm_read_shutdown_code = HEC_NO_ERROR;
         stream->sm_bflags |= SMBF_CONN_LIMITED;
         if (ctor_flags & SCF_HTTP)
         {
@@ -486,6 +489,7 @@ lsquic_stream_new (lsquic_stream_id_t id,
     }
     else
     {
+        stream->sm_read_shutdown_code = 7;  /* QUIC_STREAM_CANCELLED */
         if (ctor_flags & SCF_CRITICAL)
             cfcw = NULL;
         else
@@ -1327,11 +1331,9 @@ lsquic_stream_stop_sending_in (struct lsquic_stream *stream,
                                     && !(stream->sm_qflags & SMQF_SEND_RST))
         stream_reset(stream, 0, 0);
 
-    if (stream->sm_qflags & (SMQF_SEND_WUF | SMQF_SEND_BLOCKED \
-                             | SMQF_SEND_STOP_SENDING))
+    if (stream->sm_qflags & SMQF_SEND_BLOCKED)
     {
-        stream->sm_qflags &= ~(SMQF_SEND_WUF | SMQF_SEND_BLOCKED \
-                               | SMQF_SEND_STOP_SENDING);
+        stream->sm_qflags &= ~SMQF_SEND_BLOCKED;
         if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
             TAILQ_REMOVE(&stream->conn_pub->sending_streams, stream, next_send_stream);
     }
@@ -1803,9 +1805,7 @@ lsquic_stream_ss_frame_sent (struct lsquic_stream *stream)
 static void
 handle_early_read_shutdown_ietf (struct lsquic_stream *stream)
 {
-    /* A locally initiated unidirectional stream has no receive side. */
-    if ((stream->id & SIT_MASK) == ((stream->sm_bflags & SMBF_SERVER)
-                                            ? SIT_UNI_SERVER : SIT_UNI_CLIENT))
+    if (stream_is_outgoing_unidir(stream))
         return;
 
     if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
@@ -1820,7 +1820,7 @@ handle_early_read_shutdown_gquic (struct lsquic_stream *stream)
 {
     if (!(stream->stream_flags & STREAM_RST_SENT))
     {
-        stream_reset(stream, 7 /* QUIC_STREAM_CANCELLED */, 0);
+        stream_reset(stream, stream->sm_read_shutdown_code, 0);
         stream->sm_qflags |= SMQF_WAIT_FIN_OFF;
     }
 }
@@ -1873,6 +1873,20 @@ stream_is_incoming_unidir (const struct lsquic_stream *stream)
     }
     else
         return 0;
+}
+
+
+static int
+stream_is_outgoing_unidir (const struct lsquic_stream *stream)
+{
+    const enum stream_id_type sit = stream->id & SIT_MASK;
+
+    if (!(stream->sm_bflags & SMBF_IETF))
+        return 0;
+    else if (stream->sm_bflags & SMBF_SERVER)
+        return sit == SIT_UNI_SERVER;
+    else
+        return sit == SIT_UNI_CLIENT;
 }
 
 
@@ -4380,7 +4394,11 @@ stream_reset (struct lsquic_stream *stream, uint64_t error_code, int do_close)
     if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
         TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
                                                         next_send_stream);
-    stream->sm_qflags &= ~SMQF_SENDING_FLAGS;
+    /* In IETF QUIC a write reset leaves the receive direction intact. */
+    if (stream->sm_bflags & SMBF_IETF)
+        stream->sm_qflags &= ~SMQF_SEND_BLOCKED;
+    else
+        stream->sm_qflags &= ~SMQF_SENDING_FLAGS;
     stream->sm_qflags |= SMQF_SEND_RST;
 
     if (stream->sm_qflags & SMQF_QPACK_DEC)
@@ -4458,7 +4476,6 @@ int
 lsquic_stream_reset (lsquic_stream_t *stream, uint64_t error_code)
 {
     const int ietf = stream->sm_bflags & SMBF_IETF;
-    enum stream_q_flags pending_stop;
 
     if (error_code > (ietf ? VINT_MAX_VALUE : UINT32_MAX))
     {
@@ -4469,14 +4486,9 @@ lsquic_stream_reset (lsquic_stream_t *stream, uint64_t error_code)
         return 0;
 
     if (!stream_is_incoming_unidir(stream))
-    {
-        /* A write reset clears sending flags.  Keep an earlier read shutdown. */
-        pending_stop = stream->sm_qflags & SMQF_SEND_STOP_SENDING;
         lsquic_stream_maybe_reset(stream, error_code, 0);
-        stream->sm_qflags |= pending_stop;
-    }
-    if (ietf && !(stream->stream_flags & STREAM_U_READ_DONE))
-        stream->sm_stop_sending_code = error_code;
+    if (!(stream->stream_flags & STREAM_U_READ_DONE))
+        stream->sm_read_shutdown_code = error_code;
     return lsquic_stream_close(stream);
 }
 

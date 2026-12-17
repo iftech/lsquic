@@ -2498,7 +2498,7 @@ generate_max_stream_data_frame (struct ietf_full_conn *conn,
 
 static int
 generate_stop_sending_frame_by_id (struct ietf_full_conn *conn,
-                lsquic_stream_id_t stream_id, enum http_error_code error_code)
+                        lsquic_stream_id_t stream_id, uint64_t error_code)
 {
     struct lsquic_packet_out *packet_out;
     size_t need;
@@ -2520,7 +2520,7 @@ generate_stop_sending_frame_by_id (struct ietf_full_conn *conn,
         return -1;
     }
     LSQ_DEBUG("generated %d-byte STOP_SENDING frame (stream id: %"PRIu64", "
-        "error code: %u)", w, stream_id, error_code);
+        "error code: %"PRIu64")", w, stream_id, error_code);
     EV_LOG_GENERATED_STOP_SENDING_FRAME(LSQUIC_LOG_CONN_ID, stream_id,
                                                                 error_code);
     if (0 != lsquic_packet_out_add_frame(packet_out, conn->ifc_pub.mm, 0,
@@ -2542,7 +2542,7 @@ generate_stop_sending_frame (struct ietf_full_conn *conn,
                                                 struct lsquic_stream *stream)
 {
     if (0 == generate_stop_sending_frame_by_id(conn, stream->id,
-                                             stream->sm_stop_sending_code))
+                                             stream->sm_read_shutdown_code))
     {
         lsquic_stream_ss_frame_sent(stream);
         return 1;
@@ -10040,6 +10040,34 @@ lsquic_ietf_full_conn_test_stop_sending_critical (unsigned results[4])
 
 
 #ifndef NDEBUG
+uint64_t
+lsquic_ietf_full_conn_test_stop_sending_code (struct lsquic_stream *stream)
+{
+    struct ietf_full_conn conn = { 0 };
+    struct lsquic_packet_out packet = { 0 };
+    unsigned char data[32];
+    lsquic_stream_id_t id;
+    uint64_t code;
+    int len;
+
+    conn.ifc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
+    packet.po_path = CUR_NPATH(&conn);
+    packet.po_header_type = HETY_SHORT;
+    packet.po_data = data;
+    packet.po_n_alloc = sizeof(data);
+    lsquic_packet_out_set_pns(&packet, PNS_APP);
+    TAILQ_INIT(&conn.ifc_send_ctl.sc_scheduled_packets);
+    TAILQ_INSERT_TAIL(&conn.ifc_send_ctl.sc_scheduled_packets, &packet, po_next);
+
+    assert(generate_stop_sending_frame(&conn, stream));
+    len = conn.ifc_conn.cn_pf->pf_parse_stop_sending_frame(data,
+                                                packet.po_data_sz, &id, &code);
+    assert(len > 0 && (unsigned) len == packet.po_data_sz);
+    assert(id == stream->id);
+    return code;
+}
+
+
 static void
 test_new_connection_id (int duplicate)
 {
