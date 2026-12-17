@@ -812,6 +812,10 @@ The separate ``error_code`` field holds the outgoing reset code.
 A stream can be on one or more lists: see ``next_send_stream``,
 ``next_read_stream``, and so on.
 
+The outgoing STOP_SENDING code in ``sm_stop_sending_code`` defaults to
+``HEC_NO_ERROR``.  It is independent of the RESET_STREAM code because the
+application may shut down the two directions at different times.
+
 Incoming data is stored in ``data_in``. Outgoing data is packetized
 immediately or buffered in ``sm_buf``.
 

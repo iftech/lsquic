@@ -2541,7 +2541,8 @@ static int
 generate_stop_sending_frame (struct ietf_full_conn *conn,
                                                 struct lsquic_stream *stream)
 {
-    if (0 == generate_stop_sending_frame_by_id(conn, stream->id, HEC_NO_ERROR))
+    if (0 == generate_stop_sending_frame_by_id(conn, stream->id,
+                                             stream->sm_stop_sending_code))
     {
         lsquic_stream_ss_frame_sent(stream);
         return 1;

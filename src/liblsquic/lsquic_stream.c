@@ -465,6 +465,7 @@ lsquic_stream_new (lsquic_stream_id_t id,
     if (ctor_flags & SCF_IETF)
     {
         cfcw = &conn_pub->cfcw;
+        stream->sm_stop_sending_code = HEC_NO_ERROR;
         stream->sm_bflags |= SMBF_CONN_LIMITED;
         if (ctor_flags & SCF_HTTP)
         {
@@ -1802,6 +1803,11 @@ lsquic_stream_ss_frame_sent (struct lsquic_stream *stream)
 static void
 handle_early_read_shutdown_ietf (struct lsquic_stream *stream)
 {
+    /* A locally initiated unidirectional stream has no receive side. */
+    if ((stream->id & SIT_MASK) == ((stream->sm_bflags & SMBF_SERVER)
+                                            ? SIT_UNI_SERVER : SIT_UNI_CLIENT))
+        return;
+
     if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
         TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
                                                     next_send_stream);
@@ -4447,6 +4453,33 @@ lsquic_stream_get_webtransport_session_stream_id(const lsquic_stream_t *s) {
 
 
 #endif
+
+int
+lsquic_stream_reset (lsquic_stream_t *stream, uint64_t error_code)
+{
+    const int ietf = stream->sm_bflags & SMBF_IETF;
+    enum stream_q_flags pending_stop;
+
+    if (error_code > (ietf ? VINT_MAX_VALUE : UINT32_MAX))
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    if (lsquic_stream_is_closed(stream))
+        return 0;
+
+    if (!stream_is_incoming_unidir(stream))
+    {
+        /* A write reset clears sending flags.  Keep an earlier read shutdown. */
+        pending_stop = stream->sm_qflags & SMQF_SEND_STOP_SENDING;
+        lsquic_stream_maybe_reset(stream, error_code, 0);
+        stream->sm_qflags |= pending_stop;
+    }
+    if (ietf && !(stream->stream_flags & STREAM_U_READ_DONE))
+        stream->sm_stop_sending_code = error_code;
+    return lsquic_stream_close(stream);
+}
+
 
 int
 lsquic_stream_close (lsquic_stream_t *stream)

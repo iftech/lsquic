@@ -1847,6 +1847,15 @@ lsquic_conn_is_push_enabled (lsquic_conn_t *);
 /** Possible values for how are 0, 1, and 2.  See shutdown(2). */
 int lsquic_stream_shutdown(lsquic_stream_t *s, int how);
 
+/**
+ * Abort the open directions of a stream with an application error code.
+ * Previously closed directions keep their original disposition.
+ * Return 0 on success (including an already closed stream), or -1 with
+ * errno set to EINVAL if the code exceeds 62 bits (32 bits in gQUIC).
+ */
+int
+lsquic_stream_reset (lsquic_stream_t *s, uint64_t error_code);
+
 int lsquic_stream_close(lsquic_stream_t *s);
 
 /**
