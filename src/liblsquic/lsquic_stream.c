@@ -155,6 +155,9 @@ stream_write_buf (struct lsquic_stream *stream, const void *buf, size_t sz);
 static void
 stream_reset (struct lsquic_stream *, uint64_t error_code, int do_close);
 
+static int
+stream_is_outgoing_unidir (const struct lsquic_stream *);
+
 static size_t
 active_hq_frame_sizes (const struct lsquic_stream *);
 
@@ -465,6 +468,7 @@ lsquic_stream_new (lsquic_stream_id_t id,
     if (ctor_flags & SCF_IETF)
     {
         cfcw = &conn_pub->cfcw;
+        stream->sm_read_shutdown_code = HEC_NO_ERROR;
         stream->sm_bflags |= SMBF_CONN_LIMITED;
         if (ctor_flags & SCF_HTTP)
         {
@@ -485,6 +489,7 @@ lsquic_stream_new (lsquic_stream_id_t id,
     }
     else
     {
+        stream->sm_read_shutdown_code = 7;  /* QUIC_STREAM_CANCELLED */
         if (ctor_flags & SCF_CRITICAL)
             cfcw = NULL;
         else
@@ -1244,6 +1249,7 @@ lsquic_stream_rst_in (lsquic_stream_t *stream, uint64_t offset,
         {
             if (!(stream->sm_dflags & SMDF_ONRESET0))
             {
+                stream->sm_peer_reset_code = error_code;
                 stream->stream_if->on_reset(stream, stream->st_ctx, 0);
                 stream->sm_dflags |= SMDF_ONRESET0;
             }
@@ -1253,6 +1259,7 @@ lsquic_stream_rst_in (lsquic_stream_t *stream, uint64_t offset,
             if ((stream->sm_dflags & (SMDF_ONRESET0|SMDF_ONRESET1))
                                     != (SMDF_ONRESET0|SMDF_ONRESET1))
             {
+                stream->sm_peer_reset_code = error_code;
                 stream->stream_if->on_reset(stream, stream->st_ctx, 2);
                 stream->sm_dflags |= SMDF_ONRESET0|SMDF_ONRESET1;
             }
@@ -1308,6 +1315,7 @@ lsquic_stream_stop_sending_in (struct lsquic_stream *stream,
     if (stream->stream_if->on_reset && !(stream->sm_dflags & SMDF_ONRESET1)
                             && !(stream->stream_flags & STREAM_ONCLOSE_DONE))
     {
+        stream->sm_peer_reset_code = error_code;
         stream->stream_if->on_reset(stream, stream->st_ctx, 1);
         stream->sm_dflags |= SMDF_ONRESET1;
     }
@@ -1323,11 +1331,9 @@ lsquic_stream_stop_sending_in (struct lsquic_stream *stream,
                                     && !(stream->sm_qflags & SMQF_SEND_RST))
         stream_reset(stream, 0, 0);
 
-    if (stream->sm_qflags & (SMQF_SEND_WUF | SMQF_SEND_BLOCKED \
-                             | SMQF_SEND_STOP_SENDING))
+    if (stream->sm_qflags & SMQF_SEND_BLOCKED)
     {
-        stream->sm_qflags &= ~(SMQF_SEND_WUF | SMQF_SEND_BLOCKED \
-                               | SMQF_SEND_STOP_SENDING);
+        stream->sm_qflags &= ~SMQF_SEND_BLOCKED;
         if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
             TAILQ_REMOVE(&stream->conn_pub->sending_streams, stream, next_send_stream);
     }
@@ -1799,6 +1805,9 @@ lsquic_stream_ss_frame_sent (struct lsquic_stream *stream)
 static void
 handle_early_read_shutdown_ietf (struct lsquic_stream *stream)
 {
+    if (stream_is_outgoing_unidir(stream))
+        return;
+
     if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
         TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
                                                     next_send_stream);
@@ -1811,7 +1820,7 @@ handle_early_read_shutdown_gquic (struct lsquic_stream *stream)
 {
     if (!(stream->stream_flags & STREAM_RST_SENT))
     {
-        stream_reset(stream, 7 /* QUIC_STREAM_CANCELLED */, 0);
+        stream_reset(stream, stream->sm_read_shutdown_code, 0);
         stream->sm_qflags |= SMQF_WAIT_FIN_OFF;
     }
 }
@@ -1864,6 +1873,20 @@ stream_is_incoming_unidir (const struct lsquic_stream *stream)
     }
     else
         return 0;
+}
+
+
+static int
+stream_is_outgoing_unidir (const struct lsquic_stream *stream)
+{
+    const enum stream_id_type sit = stream->id & SIT_MASK;
+
+    if (!(stream->sm_bflags & SMBF_IETF))
+        return 0;
+    else if (stream->sm_bflags & SMBF_SERVER)
+        return sit == SIT_UNI_SERVER;
+    else
+        return sit == SIT_UNI_CLIENT;
 }
 
 
@@ -4371,7 +4394,11 @@ stream_reset (struct lsquic_stream *stream, uint64_t error_code, int do_close)
     if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
         TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
                                                         next_send_stream);
-    stream->sm_qflags &= ~SMQF_SENDING_FLAGS;
+    /* In IETF QUIC a write reset leaves the receive direction intact. */
+    if (stream->sm_bflags & SMBF_IETF)
+        stream->sm_qflags &= ~SMQF_SEND_BLOCKED;
+    else
+        stream->sm_qflags &= ~SMQF_SENDING_FLAGS;
     stream->sm_qflags |= SMQF_SEND_RST;
 
     if (stream->sm_qflags & SMQF_QPACK_DEC)
@@ -4388,6 +4415,13 @@ stream_reset (struct lsquic_stream *stream, uint64_t error_code, int do_close)
         lsquic_stream_close(stream);
     else
         maybe_conn_to_tickable_if_writeable(stream, 1);
+}
+
+
+uint64_t
+lsquic_stream_peer_reset_code (const lsquic_stream_t *stream)
+{
+    return stream->sm_peer_reset_code;
 }
 
 
@@ -4437,6 +4471,27 @@ lsquic_stream_get_webtransport_session_stream_id(const lsquic_stream_t *s) {
 
 
 #endif
+
+int
+lsquic_stream_reset (lsquic_stream_t *stream, uint64_t error_code)
+{
+    const int ietf = stream->sm_bflags & SMBF_IETF;
+
+    if (error_code > (ietf ? VINT_MAX_VALUE : UINT32_MAX))
+    {
+        errno = EINVAL;
+        return -1;
+    }
+    if (lsquic_stream_is_closed(stream))
+        return 0;
+
+    if (!stream_is_incoming_unidir(stream))
+        lsquic_stream_maybe_reset(stream, error_code, 0);
+    if (!(stream->stream_flags & STREAM_U_READ_DONE))
+        stream->sm_read_shutdown_code = error_code;
+    return lsquic_stream_close(stream);
+}
+
 
 int
 lsquic_stream_close (lsquic_stream_t *stream)

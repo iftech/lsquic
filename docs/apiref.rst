@@ -1396,8 +1396,9 @@ the engine to communicate with the user code:
         always 2; in IETF QUIC, `how` is either 0 or 1 because one can reset
         just one direction in IETF QUIC.
 
-        This callback is optional.  The reset error can still be collected
-        during next "on read" or "on write" event.
+        This callback is optional.  A subsequent read or write can report
+        the reset, but only :func:`lsquic_stream_peer_reset_code` inside
+        this callback provides the peer's application error code.
 
     .. member:: void (*on_hsk_done)(lsquic_conn_t *c, enum lsquic_hsk_status s)
 
@@ -1764,6 +1765,14 @@ Streams can be closed for reading, writing, or both.
 ``on_close()`` callback is called at some point after a stream is closed
 for both reading and writing,
 
+.. function:: uint64_t lsquic_stream_peer_reset_code (const lsquic_stream_t *stream)
+
+    Return the peer's error code for the current reset.  Call only inside
+    :member:`lsquic_stream_if.on_reset` for this stream.  In IETF QUIC,
+    ``how == 0`` reports RESET_STREAM and ``how == 1`` reports STOP_SENDING.
+    Save each code separately if needed after the callback.  In gQUIC,
+    ``how == 2`` reports the RST_STREAM code for both directions.
+
 .. function:: int lsquic_stream_shutdown (lsquic_stream_t *stream, int how)
 
     :param stream: Stream to shut down.
@@ -1776,6 +1785,19 @@ for both reading and writing,
         - 2: Stop both reading and writing.
 
     :return: 0 on success or -1 on failure.
+
+.. function:: int lsquic_stream_reset (lsquic_stream_t *stream, uint64_t error_code)
+
+    Abort the open directions of a stream.  In IETF QUIC, the application
+    code is used for RESET_STREAM on the send side and STOP_SENDING on the
+    receive side.  After sending FIN, only STOP_SENDING is needed if the
+    peer is still sending.  A direction already shut down keeps its original
+    code.  gQUIC uses a single RST_STREAM, including when the application
+    stops reading after sending FIN.
+
+    Return 0 on success, including repeated calls on a closed stream.
+    Return -1 and set errno to EINVAL if the code exceeds 62 bits in IETF
+    QUIC or 32 bits in gQUIC.
 
 .. function:: int lsquic_stream_close (lsquic_stream_t *stream)
 

@@ -805,8 +805,16 @@ with
 
 The stream has an ID (``id``). It is used to hash the stream.
 
+Before dispatching ``on_reset``, the stream saves the incoming error code
+in ``sm_peer_reset_code``. Both directions share this callback-scoped value.
+The separate ``error_code`` field holds the outgoing reset code.
+
 A stream can be on one or more lists: see ``next_send_stream``,
 ``next_read_stream``, and so on.
+
+The application can shut down the two directions at different times.
+``sm_read_shutdown_code`` supplies the code for IETF STOP_SENDING (default
+``HEC_NO_ERROR``) or gQUIC RST_STREAM after FIN (default ``QUIC_STREAM_CANCELLED``).
 
 Incoming data is stored in ``data_in``. Outgoing data is packetized
 immediately or buffered in ``sm_buf``.
