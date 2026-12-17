@@ -45,7 +45,7 @@
 #include "lsquic_bw_sampler.h"
 #include "lsquic_minmax.h"
 #include "lsquic_bbr.h"
-#include "lsquic_adaptive_cc.h"
+#include "lsquic_bbr3.h"
 #include "lsquic_send_ctl.h"
 #include "lsquic_alarmset.h"
 #include "lsquic_ver_neg.h"
@@ -153,6 +153,7 @@ enum more_flags
     MF_WANT_DATAGRAM_WRITE  = 1 << 6,
     MF_DOING_0RTT       = 1 << 7,
     MF_HAVE_HCSI        = 1 << 8,   /* Have HTTP Control Stream Incoming */
+    MF_ERROR_CODE_SET   = 1 << 9,   /* Connection error code is set */
 };
 
 
@@ -259,6 +260,7 @@ enum send_flags
  */
 #define ABORT_QUIETLY(app_error, code, ...) do {                            \
     conn->ifc_error = CONN_ERR(app_error, code);                            \
+    conn->ifc_mflags |= MF_ERROR_CODE_SET;                                  \
     ABORT_WITH_FLAG(conn, LSQ_LOG_INFO, IFC_ERROR, __VA_ARGS__);            \
 } while (0)
 
@@ -314,8 +316,8 @@ struct conn_path
     struct network_path         cop_path;
     uint64_t                    cop_path_chals[8];  /* Arbitrary number */
     uint64_t                    cop_inc_chal;       /* Incoming challenge */
-    uint64_t                    cop_bytes_in, cop_bytes_out;
     lsquic_packno_t             cop_max_packno;
+    unsigned                    cop_probe_credit;
     enum {
         /* Initialized covers cop_path.np_pack_size and cop_path.np_dcid */
         COP_INITIALIZED = 1 << 0,
@@ -329,12 +331,15 @@ struct conn_path
         COP_GOT_NONPROB = 1 << 2,
         /* Spin bit is enabled on this path. */
         COP_SPIN_BIT    = 1 << 3,
-        /* Sent an MTU-sized path challenge */
-        COP_ALLOW_MTU_PADDING = 1 << 4,
+        /* PATH_CHALLENGE is or should be the full path packet size */
+        COP_CHAL_FULL_SIZE = 1 << 4,
         /* Verified that the path MTU is at least 1200 bytes */
         COP_VALIDATED_MTU = 1 << 5,
         /* This path is retired */
         COP_RETIRED = 1 << 6,
+        /* Probe requests parked until more credit or path validation. */
+        COP_CHAL_PENDING = 1 << 7,
+        COP_RESP_PENDING = 1 << 8,
     }                           cop_flags;
     unsigned char               cop_n_chals;
     unsigned char               cop_cce_idx;
@@ -466,8 +471,6 @@ struct ietf_full_conn
     unsigned                    ifc_n_to_retire;
     unsigned                    ifc_scid_seqno;
     lsquic_time_t               ifc_scid_timestamp[MAX_SCID];
-    /* Last 8 packets had ECN markings? */
-    uint8_t                     ifc_incoming_ecn;
     unsigned char               ifc_cur_path_id;    /* Indexes ifc_paths */
     unsigned char               ifc_used_paths;     /* Bitmask */
     unsigned char               ifc_pending_paths;  /* Provisional paths */
@@ -698,10 +701,6 @@ cid_throt_alarm_expired (enum alarm_id al_id, void *ctx,
 }
 
 
-static int
-maybe_retire_dcid (struct ietf_full_conn *, const lsquic_cid_t *);
-
-
 static void
 wipe_path (struct ietf_full_conn *conn, unsigned path_id)
 {
@@ -739,6 +738,24 @@ commit_pending_path (struct ietf_full_conn *conn, unsigned path_id)
 
 
 static void
+maybe_retire_dcid (struct ietf_full_conn *, const lsquic_cid_t *);
+
+
+/* [RFC 9000], Section 8.2.4: allow the new path its initial RTT. */
+static lsquic_time_t
+path_validation_timeout (const struct ietf_full_conn *conn)
+{
+    const lsquic_time_t initial_rtt = 333333 /* [RFC 9002], Section 6.2.2 */;
+    lsquic_time_t pto, initial_pto;
+
+    pto = conn->ifc_pub.rtt_stats.srtt
+                + MAX(4 * conn->ifc_pub.rtt_stats.rttvar, 1000);
+    initial_pto = initial_rtt + 4 * (initial_rtt / 2);
+    return 3 * (MAX(pto, initial_pto) + conn->ifc_pub.max_peer_ack_usec);
+}
+
+
+static void
 path_chal_alarm_expired (enum alarm_id al_id, void *ctx,
                                 lsquic_time_t expiry, lsquic_time_t now)
 {
@@ -746,7 +763,19 @@ path_chal_alarm_expired (enum alarm_id al_id, void *ctx,
     const unsigned path_id = al_id - AL_PATH_CHAL;
     struct conn_path *const copath = &conn->ifc_paths[path_id];
 
-    if (copath->cop_n_chals < sizeof(copath->cop_path_chals)
+    if ((conn->ifc_flags & IFC_SERVER)
+        && !(copath->cop_flags & COP_VALIDATED)
+        && path_id != conn->ifc_cur_path_id)
+    {
+        LSQ_DEBUG("abandon unvalidated path #%u", path_id);
+        lsquic_send_ctl_cancel_path_verification(&conn->ifc_send_ctl,
+                                                        &copath->cop_path);
+        conn->ifc_send_flags &= ~((SF_SEND_PATH_CHAL | SF_SEND_PATH_RESP)
+                                                                << path_id);
+        maybe_retire_dcid(conn, &copath->cop_path.np_dcid);
+        wipe_path(conn, path_id);
+    }
+    else if (copath->cop_n_chals < sizeof(copath->cop_path_chals)
                                         / sizeof(copath->cop_path_chals[0]))
     {
         LSQ_DEBUG("path #%u challenge expired, schedule another one", path_id);
@@ -863,7 +892,10 @@ migra_begin (struct ietf_full_conn *conn, struct conn_path *copath,
     assert(!(migra_is_on(conn, copath - conn->ifc_paths)));
 
     dce->de_flags |= DE_ASSIGNED;
-    copath->cop_flags |= COP_INITIALIZED;
+    /* The client must pad its first preferred-address probe.
+     * See [RFC 9000], Section 8.2.1.
+     */
+    copath->cop_flags |= COP_INITIALIZED | COP_CHAL_FULL_SIZE;
     copath->cop_path.np_dcid = dce->de_cid;
     copath->cop_path.np_peer_ctx = CUR_NPATH(conn)->np_peer_ctx;
     copath->cop_path.np_pack_size
@@ -1557,7 +1589,7 @@ lsquic_ietf_full_conn_server_new (struct lsquic_engine_public *enpub,
         conn->ifc_send_flags |= SF_SEND_NEW_TOKEN;
 
     conn->ifc_paths[0].cop_path = imc->imc_path;
-    conn->ifc_paths[0].cop_flags = COP_VALIDATED|COP_INITIALIZED|COP_ALLOW_MTU_PADDING;
+    conn->ifc_paths[0].cop_flags = COP_VALIDATED|COP_INITIALIZED|COP_CHAL_FULL_SIZE;
     conn->ifc_used_paths = 1 << 0;
     maybe_enable_spin(conn, &conn->ifc_paths[0]);
     if (imc->imc_flags & IMC_ADDR_VALIDATED)
@@ -1601,7 +1633,6 @@ lsquic_ietf_full_conn_server_new (struct lsquic_engine_public *enpub,
     conn->ifc_process_incoming_packet = process_incoming_packet_fast;
 
     conn->ifc_send_ctl.sc_cur_packno = imc->imc_next_packno - 1;
-    conn->ifc_incoming_ecn = imc->imc_incoming_ecn;
     conn->ifc_pub.rtt_stats = imc->imc_rtt_stats;
 
     conn->ifc_last_live_update = now;
@@ -1793,8 +1824,8 @@ generate_timestamp_frame (struct ietf_full_conn *conn,
         LSQ_DEBUG("%s: adding frame to packet failed: %d", __func__, errno);
         return;
     }
-    packet_out->po_frame_types |= 1 << QUIC_FRAME_TIMESTAMP;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                        QUIC_FRAME_TIMESTAMP);
     packet_out->po_regen_sz += w;
 }
 
@@ -1863,10 +1894,7 @@ generate_ack_frame_for_pns (struct ietf_full_conn *conn,
     const uint64_t *ecn_counts;
     int has_missing, w;
 
-    if (conn->ifc_incoming_ecn
-                        && lsquic_send_ctl_ecn_turned_on(&conn->ifc_send_ctl))
-        ecn_counts = conn->ifc_ecn_counts_in[pns];
-    else if ((conn->ifc_mflags & MF_SEND_WRONG_COUNTS) && pns == PNS_APP)
+    if ((conn->ifc_mflags & MF_SEND_WRONG_COUNTS) && pns == PNS_APP)
     {
         /* We try once.  A more advanced version would wait until we get a
          * packet from peer and only then stop.
@@ -1874,15 +1902,20 @@ generate_ack_frame_for_pns (struct ietf_full_conn *conn,
         conn->ifc_mflags &= ~MF_SEND_WRONG_COUNTS;
         ecn_counts = conn->ifc_ecn_counts_in[pns];
     }
+    else if (conn->ifc_ecn_counts_in[pns][ECN_ECT0]
+                || conn->ifc_ecn_counts_in[pns][ECN_ECT1]
+                || conn->ifc_ecn_counts_in[pns][ECN_CE])
+        /* [RFC 9000], Section 13.4.1: retain received ECN counts in later ACKs. */
+        ecn_counts = conn->ifc_ecn_counts_in[pns];
     else
         ecn_counts = NULL;
 
     w = conn->ifc_conn.cn_pf->pf_gen_ack_frame(
             packet_out->po_data + packet_out->po_data_sz,
             lsquic_packet_out_avail(packet_out),
-            (gaf_rechist_first_f)        lsquic_rechist_first,
-            (gaf_rechist_next_f)         lsquic_rechist_next,
-            (gaf_rechist_largest_recv_f) lsquic_rechist_largest_recv,
+            lsquic_rechist_first_cb,
+            lsquic_rechist_next_cb,
+            lsquic_rechist_largest_recv_cb,
             &conn->ifc_rechist[pns], now, &has_missing, &packet_out->po_ack2ed,
             ecn_counts);
     if (w < 0) {
@@ -1907,14 +1940,14 @@ generate_ack_frame_for_pns (struct ietf_full_conn *conn,
         ++w;
     }
 
-    packet_out->po_frame_types |= 1 << QUIC_FRAME_ACK;
     if (0 != lsquic_packet_out_add_frame(packet_out, conn->ifc_pub.mm, 0,
                             QUIC_FRAME_ACK, packet_out->po_data_sz, w))
     {
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return -1;
     }
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                                QUIC_FRAME_ACK);
     packet_out->po_regen_sz += w;
     if (has_missing && !(conn->ifc_mflags & MF_IGNORE_MISSING))
         conn->ifc_flags |= IFC_ACK_HAD_MISS;
@@ -2035,8 +2068,8 @@ generate_max_data_frame (struct ietf_full_conn *conn)
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return;
     }
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
-    packet_out->po_frame_types |= QUIC_FTBIT_MAX_DATA;
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                        QUIC_FRAME_MAX_DATA);
     conn->ifc_send_flags &= ~SF_SEND_MAX_DATA;
     conn->ifc_last_max_data_off_sent = offset;
 }
@@ -2086,8 +2119,8 @@ generate_new_token_frame (struct ietf_full_conn *conn, lsquic_time_t now)
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return;
     }
-    packet_out->po_frame_types |= QUIC_FTBIT_NEW_TOKEN;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                        QUIC_FRAME_NEW_TOKEN);
 
     conn->ifc_send_flags &= ~SF_SEND_NEW_TOKEN;
     (void) token_sz;
@@ -2163,8 +2196,8 @@ generate_new_cid_frame (struct ietf_full_conn *conn, lsquic_time_t now)
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return -1;
     }
-    packet_out->po_frame_types |= QUIC_FTBIT_NEW_CONNECTION_ID;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                QUIC_FRAME_NEW_CONNECTION_ID);
 
     if (!can_issue_cids(conn))
     {
@@ -2276,8 +2309,8 @@ generate_retire_cid_frame (struct ietf_full_conn *conn)
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return -1;
     }
-    packet_out->po_frame_types |= QUIC_FTBIT_RETIRE_CONNECTION_ID;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                            QUIC_FRAME_RETIRE_CONNECTION_ID);
 
     TAILQ_REMOVE(&conn->ifc_to_retire, dce, de_next_to_ret);
     --conn->ifc_n_to_retire;
@@ -2340,8 +2373,8 @@ generate_streams_blocked_frame (struct ietf_full_conn *conn, enum stream_dir sd)
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return;
     }
-    packet_out->po_frame_types |= QUIC_FTBIT_STREAM_BLOCKED;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                    QUIC_FRAME_STREAM_BLOCKED);
     conn->ifc_send_flags &= ~(SF_SEND_STREAMS_BLOCKED << sd);
 }
 
@@ -2395,8 +2428,8 @@ generate_max_streams_frame (struct ietf_full_conn *conn, enum stream_dir sd)
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return;
     }
-    packet_out->po_frame_types |= QUIC_FTBIT_MAX_STREAMS;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                        QUIC_FRAME_MAX_STREAMS);
     conn->ifc_send_flags &= ~(SF_SEND_MAX_STREAMS << sd);
 
     sit = gen_sit(!(conn->ifc_flags & IFC_SERVER), sd);
@@ -2451,8 +2484,8 @@ generate_blocked_frame (struct ietf_full_conn *conn)
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return 0;
     }
-    packet_out->po_frame_types |= QUIC_FTBIT_BLOCKED;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                            QUIC_FRAME_BLOCKED);
 
     return 1;
 }
@@ -2489,8 +2522,8 @@ generate_max_stream_data_frame (struct ietf_full_conn *conn,
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return 0;
     }
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz);
-    packet_out->po_frame_types |= 1 << QUIC_FRAME_MAX_STREAM_DATA;
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz,
+                                                    QUIC_FRAME_MAX_STREAM_DATA);
     lsquic_stream_max_stream_data_sent(stream);
     return 1;
 }
@@ -2529,8 +2562,8 @@ generate_stop_sending_frame_by_id (struct ietf_full_conn *conn,
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return -1;
     }
-    packet_out->po_frame_types |= QUIC_FTBIT_STOP_SENDING;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                    QUIC_FRAME_STOP_SENDING);
 
     return 0;
 }
@@ -2609,8 +2642,8 @@ generate_rst_stream_frame (struct ietf_full_conn *conn,
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return 0;
     }
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz);
-    packet_out->po_frame_types |= 1 << QUIC_FRAME_RST_STREAM;
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz,
+                                                        QUIC_FRAME_RST_STREAM);
     lsquic_stream_rst_frame_sent(stream);
     LSQ_DEBUG("wrote RST: stream %"PRIu64"; offset %"PRIu64"; error code "
               "%"PRIu64, stream->id, stream->tosend_off, stream->error_code);
@@ -2839,6 +2872,8 @@ service_streams (struct ietf_full_conn *conn)
              * is about to be aborted.
              */
             ABORT_ERROR("aborted due to error in stream %"PRIu64, stream->id);
+        if (stream->sm_qflags & SMQF_DRAIN_READ)
+            lsquic_stream_drain_read(stream);
         if (stream->sm_qflags & SMQF_CALL_ONCLOSE)
             lsquic_stream_call_on_close(stream);
         if (stream->sm_qflags & SMQF_FREE_STREAM)
@@ -3445,17 +3480,7 @@ try_to_begin_migration (struct ietf_full_conn *conn,
 
     if (!conn->ifc_settings->es_allow_migration)
     {
-        LSQ_DEBUG("Migration not allowed: retire PreferredAddress CID");
-        return BM_NOT_MIGRATING;
-    }
-
-    if (conn->ifc_conn.cn_version <= LSQVER_ID27 /* Starting with ID-29,
-        disable_active_migration TP applies only to the time period during
-        the handshake.  Our client does not migrate during the handshake:
-        this code runs only after handshake has succeeded. */
-                && (params->tp_set & (1 << TPI_DISABLE_ACTIVE_MIGRATION)))
-    {
-        LSQ_DEBUG("TP disables migration: retire PreferredAddress CID");
+        LSQ_DEBUG("Migration disabled by local settings");
         return BM_NOT_MIGRATING;
     }
 
@@ -3547,10 +3572,6 @@ maybe_start_migration (struct ietf_full_conn *conn)
         case BM_MIGRATING:
             break;
         case BM_NOT_MIGRATING:
-            if (lconn->cn_version == LSQVER_ID27)
-                retire_cid_from_tp(conn, params);
-            else
-            {
 /*
  * [draft-ietf-quic-transport-28] Section 5.1.1:
  "                         Connection IDs that are issued and not
@@ -3559,11 +3580,10 @@ maybe_start_migration (struct ietf_full_conn *conn)
  " This includes the connection ID issued by the server via the
  " preferred_address transport parameter.
  */
-                LSQ_DEBUG("not migrating: save DCID from transport params");
-                (void) insert_new_dcid(conn, 1,
-                            &params->tp_preferred_address.cid,
-                            params->tp_preferred_address.srst, 0);
-            }
+            LSQ_DEBUG("not migrating: save DCID from transport params");
+            (void) insert_new_dcid(conn, 1,
+                        &params->tp_preferred_address.cid,
+                        params->tp_preferred_address.srst, 0);
             break;
         case BM_ERROR:
             ABORT_QUIETLY(0, TEC_INTERNAL_ERROR, "error initiating migration");
@@ -3728,6 +3748,7 @@ apply_trans_params (struct ietf_full_conn *conn,
         CUR_NPATH(conn)->np_pack_size = conn->ifc_max_udp_payload;
         LSQ_DEBUG("decrease packet size to %hu bytes",
                                                 CUR_NPATH(conn)->np_pack_size);
+        lsquic_send_ctl_packet_size_changed(&conn->ifc_send_ctl);
     }
 
     if (params->tp_active_connection_id_limit > conn->ifc_conn.cn_n_cces)
@@ -3876,8 +3897,7 @@ handshake_ok (struct lsquic_conn *lconn)
     }
 
     LSQ_DEBUG("peer transport parameters: %s",
-                    ((lconn->cn_version == LSQVER_ID27 ? lsquic_tp_to_str_27
-                    : lsquic_tp_to_str)(params, buf, sizeof(buf)), buf));
+                    (lsquic_tp_to_str(params, buf, sizeof(buf)), buf));
     if (0 != apply_trans_params(conn, params))
         return -1;
 
@@ -3926,7 +3946,7 @@ handshake_ok (struct lsquic_conn *lconn)
         }
 //         if (conn->ifc_conn.cn_version != params->tp_chosen_version)
 //         {
-//             LSQ_DEBUG("version negociation: switch version from %s to %s",
+//             LSQ_DEBUG("version negotiation: switch version from %s to %s",
 //                   lsquic_ver2str[conn->ifc_conn.cn_version],
 //                   lsquic_ver2str[params->tp_chosen_version]);
 //             conn->ifc_conn.cn_version = params->tp_chosen_version;
@@ -4176,7 +4196,8 @@ immediate_close (struct ietf_full_conn *conn)
         conn_err = CONN_ERR(0, TEC_APPLICATION_ERROR);
         error_reason = NULL;
     }
-    else if (conn->ifc_error.u.err != 0)
+    else if (conn->ifc_error.u.err != 0
+                            || (conn->ifc_mflags & MF_ERROR_CODE_SET))
     {
         conn_err = conn->ifc_error;
         error_reason = conn->ifc_errmsg;
@@ -4218,8 +4239,8 @@ immediate_close (struct ietf_full_conn *conn)
         LSQ_WARN("%s: adding frame to packet failed: %d", __func__, errno);
         return TICK_CLOSE;
     }
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz);
-    packet_out->po_frame_types |= 1 << QUIC_FRAME_CONNECTION_CLOSE;
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz,
+                                                QUIC_FRAME_CONNECTION_CLOSE);
     conn->ifc_mflags |= MF_CONN_CLOSE_PACK;
     LSQ_DEBUG("generated CONNECTION_CLOSE frame in its own packet");
     return TICK_SEND|TICK_CLOSE;
@@ -4319,7 +4340,8 @@ write_is_possible (struct ietf_full_conn *conn)
 
     packet_out = lsquic_send_ctl_last_scheduled(&conn->ifc_send_ctl, PNS_APP,
                                                         CUR_NPATH(conn), 0);
-    return (packet_out && lsquic_packet_out_avail(packet_out) > 10)
+    return (packet_out && lsquic_packet_out_has_writeable_space(packet_out,
+                                                    WRITE_DISPATCH_MIN_SPACE))
         || lsquic_send_ctl_can_send(&conn->ifc_send_ctl);
 }
 
@@ -4383,8 +4405,8 @@ generate_connection_close_packet (struct ietf_full_conn *conn)
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return;
     }
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz);
-    packet_out->po_frame_types |= 1 << QUIC_FRAME_CONNECTION_CLOSE;
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz,
+                                                QUIC_FRAME_CONNECTION_CLOSE);
     conn->ifc_mflags |= MF_CONN_CLOSE_PACK;
     EV_LOG_CONN_EVENT(LSQUIC_LOG_CONN_ID,
             "generated CONNECTION_CLOSE frame in its own packet");
@@ -4447,9 +4469,9 @@ generate_ping_frame (struct ietf_full_conn *conn, lsquic_time_t now)
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return;
     }
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz,
+                                                            QUIC_FRAME_PING);
     packet_out->po_regen_sz += sz;
-    packet_out->po_frame_types |= 1 << QUIC_FRAME_PING;
     LSQ_DEBUG("wrote PING frame");
     conn->ifc_send_flags &= ~SF_SEND_PING;
     if (!(conn->ifc_flags & IFC_SERVER))
@@ -4484,8 +4506,8 @@ generate_handshake_done_frame (struct ietf_full_conn *conn,
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return;
     }
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz);
-    packet_out->po_frame_types |= QUIC_FTBIT_HANDSHAKE_DONE;
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz,
+                                                    QUIC_FRAME_HANDSHAKE_DONE);
     LSQ_DEBUG("generated HANDSHAKE_DONE frame");
     conn->ifc_send_flags &= ~SF_SEND_HANDSHAKE_DONE;
 }
@@ -4529,8 +4551,8 @@ generate_ack_frequency_frame (struct ietf_full_conn *conn, lsquic_time_t unused)
         return;
     }
     conn->ifc_last_pack_tol = conn->ifc_last_calc_pack_tol;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz);
-    packet_out->po_frame_types |= QUIC_FTBIT_ACK_FREQUENCY;
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz,
+                                                    QUIC_FRAME_ACK_FREQUENCY);
     EV_LOG_CONN_EVENT(LSQUIC_LOG_CONN_ID,
         "Generated ACK_FREQUENCY(seqno: %u; pack_tol: %u; "
         "upd: %u; ignore: %d)", conn->ifc_ack_freq_seqno,
@@ -4550,43 +4572,129 @@ generate_ack_frequency_frame (struct ietf_full_conn *conn, lsquic_time_t unused)
 }
 
 
-static int
+static void
 maybe_pad_packet (struct ietf_full_conn *conn,
                                         struct lsquic_packet_out *packet_out)
 {
-    const struct conn_path *copath = NPATH2CPATH(packet_out->po_path);
-    const struct lsquic_packet_out *scheduled;
-    uint64_t bytes_out, limit;
-    size_t packet_sz;
     unsigned short avail;
 
     avail = lsquic_packet_out_avail(packet_out);
-    packet_sz = lsquic_packet_out_total_sz(&conn->ifc_conn, packet_out);
-    if (!(copath->cop_flags & COP_VALIDATED))
-    {
-        bytes_out = copath->cop_bytes_out;
-        /* Include this packet and other queued packets on the same path. */
-        TAILQ_FOREACH(scheduled, &conn->ifc_send_ctl.sc_scheduled_packets,
-                                                                    po_next)
-            if (scheduled->po_path == packet_out->po_path)
-                bytes_out += lsquic_packet_out_total_sz(&conn->ifc_conn,
-                                                                scheduled);
-        limit = 3 * copath->cop_bytes_in;
-        if (bytes_out > limit
-                    || packet_sz + limit - bytes_out < IQUIC_MIN_INIT_PACKET_SZ)
-            return 0;
-        if (avail > limit - bytes_out)
-            avail = limit - bytes_out;
-    }
     if (avail)
     {
         memset(packet_out->po_data + packet_out->po_data_sz, 0, avail);
-        lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, avail);
-        packet_out->po_frame_types |= QUIC_FTBIT_PADDING;
+        lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, avail,
+                                                            QUIC_FRAME_PADDING);
         LSQ_DEBUG("added %hu-byte PADDING frame to packet %"PRIu64, avail,
                                                         packet_out->po_packno);
     }
-    return packet_sz + avail >= IQUIC_MIN_INIT_PACKET_SZ;
+}
+
+
+/* Only probes are constructed on unvalidated server paths.  Charge them
+ * here, including queued bytes, and never refund discarded packets.
+ */
+static int
+path_probe_is_limited (const struct ietf_full_conn *conn,
+                                                const struct conn_path *path)
+{
+    return (conn->ifc_flags & IFC_SERVER)
+        && !(path->cop_flags & COP_VALIDATED);
+}
+
+
+/* Accounting failures indicate an internal error, not ordinary starvation. */
+static void
+abort_probe_accounting (struct ietf_full_conn *conn, struct conn_path *path)
+{
+    path->cop_probe_credit = 0;
+    lsquic_send_ctl_drop_scheduled(&conn->ifc_send_ctl);
+    ABORT_ERROR("path probe exceeds reserved credit");
+}
+
+
+struct path_probe_packet
+{
+    enum {
+        PPS_OK,
+        PPS_NO_CREDIT,
+        PPS_NO_PACKET,
+    }                           status;
+    struct lsquic_packet_out   *packet_out;
+};
+
+
+static struct path_probe_packet
+get_path_probe_packet (struct ietf_full_conn *conn, unsigned path_id,
+                                                            unsigned need)
+{
+    struct conn_path *const path = &conn->ifc_paths[path_id];
+    struct lsquic_packet_out *packet_out;
+    size_t overhead;
+
+    if (path_probe_is_limited(conn, path))
+    {
+        /* Reserve the longest packet number before allocating.  Requiring
+         * this allowance even for an existing packet is conservative.
+         */
+        overhead = conn->ifc_conn.cn_pf->pf_packout_max_header_size(
+                &conn->ifc_conn, PO_CONN_ID | (PACKNO_BITS_3 << POBIT_SHIFT),
+                path->cop_path.np_dcid.len, HETY_SHORT, 0)
+                        + conn->ifc_conn.cn_esf_c->esf_tag_len;
+        if (overhead > path->cop_probe_credit
+                            || need > path->cop_probe_credit - overhead)
+            return (struct path_probe_packet) { .status = PPS_NO_CREDIT };
+    }
+
+    packet_out = get_writeable_packet_on_path(conn, need, &path->cop_path, 1);
+    if (packet_out)
+    {
+        if (path_probe_is_limited(conn, path) && packet_out->po_data_sz == 0)
+        {
+            overhead = lsquic_packet_out_total_sz(&conn->ifc_conn, packet_out);
+            if (overhead > path->cop_probe_credit
+                            || need > path->cop_probe_credit - overhead)
+            {
+                abort_probe_accounting(conn, path);
+                return (struct path_probe_packet) { .status = PPS_NO_PACKET };
+            }
+            path->cop_probe_credit -= overhead;
+        }
+        return (struct path_probe_packet) { PPS_OK, packet_out };
+    }
+    else
+        return (struct path_probe_packet) { .status = PPS_NO_PACKET };
+}
+
+
+static void
+maybe_pad_path_probe (struct ietf_full_conn *conn, struct conn_path *path,
+                                        struct lsquic_packet_out *packet_out)
+{
+    unsigned size, padding, target;
+
+    if (path_probe_is_limited(conn, path))
+    {
+        size = lsquic_packet_out_total_sz(&conn->ifc_conn, packet_out);
+        target = MIN(path->cop_path.np_pack_size, IQUIC_MIN_INIT_PACKET_SZ);
+        if (size < path->cop_path.np_pack_size
+            && path->cop_path.np_pack_size - size <= path->cop_probe_credit)
+        {
+            target = path->cop_path.np_pack_size;
+        }
+        if (size >= target)
+            return;
+        padding = target - size;
+        if (padding <= path->cop_probe_credit
+                            && padding <= lsquic_packet_out_avail(packet_out))
+        {
+            memset(packet_out->po_data + packet_out->po_data_sz, 0, padding);
+            lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out,
+                                                padding, QUIC_FRAME_PADDING);
+            path->cop_probe_credit -= padding;
+        }
+    }
+    else
+        maybe_pad_packet(conn, packet_out);
 }
 
 
@@ -4595,6 +4703,7 @@ generate_path_chal_frame (struct ietf_full_conn *conn, lsquic_time_t now,
                                                             unsigned path_id)
 {
     struct lsquic_packet_out *packet_out;
+    struct path_probe_packet ret;
     struct conn_path *copath;
     unsigned need;
     int w;
@@ -4608,6 +4717,22 @@ generate_path_chal_frame (struct ietf_full_conn *conn, lsquic_time_t now,
         assert(path_id == conn->ifc_mig_path_id);
 
     copath = &conn->ifc_paths[path_id];
+    need = conn->ifc_conn.cn_pf->pf_path_chal_frame_size();
+    ret = get_path_probe_packet(conn, path_id, need);
+    switch (ret.status)
+    {
+    case PPS_OK:
+        assert(ret.packet_out);
+        packet_out = ret.packet_out;
+        break;
+    case PPS_NO_CREDIT:
+        copath->cop_flags |= COP_CHAL_PENDING;
+        conn->ifc_send_flags &= ~(SF_SEND_PATH_CHAL << path_id);
+        return;
+    default:
+        return;
+    }
+
     if (copath->cop_n_chals >= sizeof(copath->cop_path_chals)
                                         / sizeof(copath->cop_path_chals[0]))
     {
@@ -4618,11 +4743,6 @@ generate_path_chal_frame (struct ietf_full_conn *conn, lsquic_time_t now,
                                         / sizeof(copath->cop_path_chals[0]) - 1;
     }
 
-    need = conn->ifc_conn.cn_pf->pf_path_chal_frame_size();
-    packet_out = get_writeable_packet_on_path(conn, need, &copath->cop_path, 1);
-    if (!packet_out)
-        return;
-
     RAND_bytes((void *) &copath->cop_path_chals[copath->cop_n_chals],
                                             sizeof(copath->cop_path_chals[0]));
     w = conn->ifc_conn.cn_pf->pf_gen_path_chal_frame(
@@ -4632,6 +4752,12 @@ generate_path_chal_frame (struct ietf_full_conn *conn, lsquic_time_t now,
     if (w < 0)
     {
         ABORT_ERROR("generating PATH_CHALLENGE frame failed: %d", errno);
+        return;
+    }
+    if (path_probe_is_limited(conn, copath)
+                                    && (unsigned) w > copath->cop_probe_credit)
+    {
+        abort_probe_accounting(conn, copath);
         return;
     }
     LSQ_DEBUG("generated %d-byte PATH_CHALLENGE frame for path %d; challenge: %s"
@@ -4648,14 +4774,35 @@ generate_path_chal_frame (struct ietf_full_conn *conn, lsquic_time_t now,
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return;
     }
-    packet_out->po_frame_types |= QUIC_FTBIT_PATH_CHALLENGE;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                    QUIC_FRAME_PATH_CHALLENGE);
     packet_out->po_regen_sz += w;
     conn->ifc_send_flags &= ~(SF_SEND_PATH_CHAL << path_id);
-    if (maybe_pad_packet(conn, packet_out))
-        copath->cop_flags |= COP_ALLOW_MTU_PADDING;
-    lsquic_alarmset_set(&conn->ifc_alset, AL_PATH_CHAL + path_id,
-                now + (INITIAL_CHAL_TIMEOUT << (copath->cop_n_chals - 1)));
+    copath->cop_flags &= ~COP_CHAL_PENDING;
+    if (path_probe_is_limited(conn, copath))
+    {
+        enum {
+            PATH_CHAL_PRECEDES_PATH_RESP = 1 /
+                        (SEND_PATH_RESP == SEND_PATH_CHAL + N_PATHS),
+        };
+
+        copath->cop_probe_credit -= w;
+        /* Let the pending response append its frame before spending credit
+         * on padding.
+         */
+        if (!(conn->ifc_send_flags & (SF_SEND_PATH_RESP << path_id)))
+            maybe_pad_path_probe(conn, copath, packet_out);
+
+        if (lsquic_packet_out_total_sz(&conn->ifc_conn, packet_out)
+                                            >= copath->cop_path.np_pack_size)
+            copath->cop_flags |= COP_CHAL_FULL_SIZE;
+    }
+    else if (copath->cop_flags & COP_CHAL_FULL_SIZE)
+        maybe_pad_path_probe(conn, copath, packet_out);
+    /* Unvalidated server paths already have a validation deadline. */
+    if (!path_probe_is_limited(conn, copath))
+        lsquic_alarmset_set(&conn->ifc_alset, AL_PATH_CHAL + path_id,
+                    now + (INITIAL_CHAL_TIMEOUT << (copath->cop_n_chals - 1)));
 }
 
 
@@ -4692,15 +4839,27 @@ generate_path_resp_frame (struct ietf_full_conn *conn, lsquic_time_t now,
                                                             unsigned path_id)
 {
     struct lsquic_packet_out *packet_out;
+    struct path_probe_packet ret;
     struct conn_path *copath;
     unsigned need;
     int w;
 
     copath = &conn->ifc_paths[path_id];
     need = conn->ifc_conn.cn_pf->pf_path_resp_frame_size();
-    packet_out = get_writeable_packet_on_path(conn, need, &copath->cop_path, 1);
-    if (!packet_out)
+    ret = get_path_probe_packet(conn, path_id, need);
+    switch (ret.status)
+    {
+    case PPS_OK:
+        assert(ret.packet_out);
+        packet_out = ret.packet_out;
+        break;
+    case PPS_NO_CREDIT:
+        copath->cop_flags |= COP_RESP_PENDING;
+        conn->ifc_send_flags &= ~(SF_SEND_PATH_RESP << path_id);
         return;
+    default:
+        return;
+    }
 
     w = conn->ifc_conn.cn_pf->pf_gen_path_resp_frame(
             packet_out->po_data + packet_out->po_data_sz,
@@ -4709,6 +4868,12 @@ generate_path_resp_frame (struct ietf_full_conn *conn, lsquic_time_t now,
     if (w < 0)
     {
         ABORT_ERROR("generating PATH_RESPONSE frame failed: %d", errno);
+        return;
+    }
+    if (path_probe_is_limited(conn, copath)
+                                    && (unsigned) w > copath->cop_probe_credit)
+    {
+        abort_probe_accounting(conn, copath);
         return;
     }
     LSQ_DEBUG("generated %d-byte PATH_RESPONSE frame; response: %016"PRIX64,
@@ -4721,9 +4886,20 @@ generate_path_resp_frame (struct ietf_full_conn *conn, lsquic_time_t now,
         ABORT_ERROR("adding frame to packet failed: %d", errno);
         return;
     }
-    packet_out->po_frame_types |= QUIC_FTBIT_PATH_RESPONSE;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
-    maybe_pad_packet(conn, packet_out);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                    QUIC_FRAME_PATH_RESPONSE);
+    if (path_probe_is_limited(conn, copath))
+        copath->cop_probe_credit -= w;
+    maybe_pad_path_probe(conn, copath, packet_out);
+    /* An unvalidated server path has only one outgoing challenge. */
+    if (path_probe_is_limited(conn, copath)
+        && (packet_out->po_frame_types & QUIC_FTBIT_PATH_CHALLENGE)
+        && lsquic_packet_out_total_sz(&conn->ifc_conn, packet_out)
+                                            >= copath->cop_path.np_pack_size)
+    {
+        copath->cop_flags |= COP_CHAL_FULL_SIZE;
+    }
+    copath->cop_flags &= ~COP_RESP_PENDING;
     packet_out->po_regen_sz += w;
     conn->ifc_send_flags &= ~(SF_SEND_PATH_RESP << path_id);
 }
@@ -4767,7 +4943,7 @@ ietf_full_conn_ci_next_packet_to_send (struct lsquic_conn *lconn,
 
     packet_out = lsquic_send_ctl_next_packet_to_send(&conn->ifc_send_ctl,
                                                                     to_coal);
-    if (packet_out)
+    if (packet_out && !(packet_out->po_flags & PO_ENCRYPTED))
     {
         cpath = NPATH2CPATH(packet_out->po_path);
         lsquic_packet_out_set_spin_bit(packet_out, cpath->cop_spin_bit);
@@ -5086,11 +5262,7 @@ process_path_challenge_frame (struct ietf_full_conn *conn,
 }
 
 
-/* Why "maybe?"  Because it is possible that the peer did not provide us
- * enough CIDs and we had to reuse one.  See init_new_path().
- * Return -1 if the assigned DCE is absent (it may already be retired).
- */
-static int
+static void
 maybe_retire_dcid (struct ietf_full_conn *conn, const lsquic_cid_t *dcid)
 {
     struct conn_path *copath;
@@ -5106,7 +5278,7 @@ maybe_retire_dcid (struct ietf_full_conn *conn, const lsquic_cid_t *dcid)
     {
         LSQ_INFOC("cannot retire %"CID_FMT", as it is used on more than one"
             "path ", CID_BITS(dcid));
-        return 0;
+        return;
     }
 
     for (dce = conn->ifc_dces; dce < DCES_END(conn); ++dce)
@@ -5114,11 +5286,8 @@ maybe_retire_dcid (struct ietf_full_conn *conn, const lsquic_cid_t *dcid)
                             && LSQUIC_CIDS_EQ(&(*dce)->de_cid, dcid))
             break;
 
-    if (dce == DCES_END(conn))
-        return -1;
-
-    retire_dcid(conn, dce);
-    return 0;
+    if (dce < DCES_END(conn))
+        retire_dcid(conn, dce);
 }
 
 
@@ -5154,6 +5323,7 @@ static void
 switch_path_to (struct ietf_full_conn *conn, unsigned char path_id)
 {
     const unsigned char old_path_id = conn->ifc_cur_path_id;
+    const struct network_path *const old_path = CUR_NPATH(conn);
     const int keep_path_properties = conn->ifc_settings->es_optimistic_nat
                     && only_peer_port_changed(CUR_NPATH(conn),
                                     &conn->ifc_paths[path_id].cop_path);
@@ -5169,14 +5339,12 @@ switch_path_to (struct ietf_full_conn *conn, unsigned char path_id)
         LSQ_DEBUG("keep path properties: set MTU to %hu",
                         conn->ifc_paths[path_id].cop_path.np_pack_size);
     }
-    lsquic_send_ctl_repath(&conn->ifc_send_ctl,
-        CUR_NPATH(conn), &conn->ifc_paths[path_id].cop_path,
-        keep_path_properties);
-    if (0 != maybe_retire_dcid(conn, &CUR_NPATH(conn)->np_dcid))
-        ABORT_ERROR("cannot find assigned DCID to retire");
     conn->ifc_cur_path_id = path_id;
     conn->ifc_pub.path = CUR_NPATH(conn);
     conn->ifc_conn.cn_cur_cce_idx = CUR_CPATH(conn)->cop_cce_idx;
+    lsquic_send_ctl_repath(&conn->ifc_send_ctl, old_path,
+                                    CUR_NPATH(conn), keep_path_properties);
+    maybe_retire_dcid(conn, &old_path->np_dcid);
     conn->ifc_send_flags &= ~(SF_SEND_PATH_CHAL << old_path_id);
     conn->ifc_send_flags &= ~(SF_SEND_PATH_RESP << old_path_id);
     lsquic_alarmset_unset(&conn->ifc_alset, AL_PATH_CHAL + old_path_id);
@@ -5214,23 +5382,32 @@ process_path_response_frame (struct ietf_full_conn *conn,
                     goto found;
     }
 
-    ABORT_QUIETLY(0, TEC_PROTOCOL_VIOLATION,
-            "received path response %s that does not correspond to any "
-            "challenge sent on this path",
-            HEXSTR((unsigned char *) &path_resp, sizeof(path_resp), hexbuf));
-    return 0;
+    /* A delayed response may refer to an expired or evicted challenge.
+     * Ignoring it is permitted by [RFC 9000], Section 19.18.
+     */
+    LSQ_DEBUG("ignore unmatched path response");
+    return parsed_len;
 
   found:
-    if (path->cop_flags & COP_ALLOW_MTU_PADDING)
+    if (path->cop_flags & COP_RESP_PENDING)
+        conn->ifc_send_flags |= SF_SEND_PATH_RESP << path_id;
+    path->cop_flags &= ~(COP_CHAL_PENDING | COP_RESP_PENDING);
+    lsquic_alarmset_unset(&conn->ifc_alset, AL_PATH_CHAL + path_id);
+    if (path->cop_flags & COP_CHAL_FULL_SIZE)
     {
-        path->cop_flags |= (COP_VALIDATED | COP_VALIDATED_MTU);
+        path->cop_flags |= COP_VALIDATED;
+        if (path->cop_path.np_pack_size >= IQUIC_MIN_INIT_PACKET_SZ)
+            path->cop_flags |= COP_VALIDATED_MTU;
         conn->ifc_send_flags &= ~(SF_SEND_PATH_CHAL << path_id);
-        lsquic_alarmset_unset(&conn->ifc_alset, AL_PATH_CHAL + path_id);
     }
     else
     {
-        path->cop_flags |= (COP_VALIDATED | COP_ALLOW_MTU_PADDING);
-        conn->ifc_send_flags |= (SF_SEND_PATH_CHAL << path_id);
+        path->cop_flags |= COP_VALIDATED | COP_CHAL_FULL_SIZE;
+        path->cop_n_chals = 0;
+        if (path->cop_path.np_pack_size >= IQUIC_MIN_INIT_PACKET_SZ)
+            conn->ifc_send_flags |= SF_SEND_PATH_CHAL << path_id;
+        else
+            conn->ifc_send_flags &= ~(SF_SEND_PATH_CHAL << path_id);
     }
     switch ((path_id != conn->ifc_cur_path_id) |
                         (!!(path->cop_flags & COP_GOT_NONPROB) << 1))
@@ -6924,9 +7101,30 @@ init_new_path (struct ietf_full_conn *conn, struct conn_path *path,
 }
 
 
+static void
+credit_path_probes (struct ietf_full_conn *conn, unsigned path_id,
+                                                    unsigned packet_size)
+{
+    struct conn_path *const path = &conn->ifc_paths[path_id];
+
+    if (path_probe_is_limited(conn, path))
+    {
+        if (packet_size > (UINT_MAX - path->cop_probe_credit) / 3)
+            path->cop_probe_credit = UINT_MAX;
+        else
+            path->cop_probe_credit += 3 * packet_size;
+        if (path->cop_flags & COP_CHAL_PENDING)
+            conn->ifc_send_flags |= SF_SEND_PATH_CHAL << path_id;
+        if (path->cop_flags & COP_RESP_PENDING)
+            conn->ifc_send_flags |= SF_SEND_PATH_RESP << path_id;
+        path->cop_flags &= ~(COP_CHAL_PENDING | COP_RESP_PENDING);
+    }
+}
+
+
 static int
 on_new_or_unconfirmed_path (struct ietf_full_conn *conn,
-                                    const struct lsquic_packet_in *packet_in)
+            const struct lsquic_packet_in *packet_in, unsigned packet_size)
 {
     struct lsquic_conn *const lconn = &conn->ifc_conn;
     struct conn_path *const path = &conn->ifc_paths[packet_in->pi_path_id];
@@ -6963,6 +7161,14 @@ on_new_or_unconfirmed_path (struct ietf_full_conn *conn,
         if (0 == init_new_path(conn, path, dcid_changed))
         {
             path->cop_flags |= COP_INITIALIZED;
+            if (conn->ifc_flags & IFC_SERVER)
+                lsquic_alarmset_set(&conn->ifc_alset,
+                    AL_PATH_CHAL + packet_in->pi_path_id,
+                    packet_in->pi_received + path_validation_timeout(conn));
+            if (!(conn->ifc_flags & IFC_SERVER)
+                    && packet_size >= IQUIC_MIN_INIT_PACKET_SZ / 3
+                    && path->cop_path.np_pack_size >= IQUIC_MIN_INIT_PACKET_SZ)
+                path->cop_flags |= COP_CHAL_FULL_SIZE;
         }
         else
         {
@@ -6983,6 +7189,7 @@ on_new_or_unconfirmed_path (struct ietf_full_conn *conn,
         switch_path_to(conn, packet_in->pi_path_id);
     }
 
+    credit_path_probes(conn, packet_in->pi_path_id, packet_size);
     path->cop_cce_idx = cce - lconn->cn_cces;
     cce->cce_flags |= CCE_USED;
     LOG_SCIDS(conn);
@@ -7073,8 +7280,7 @@ try_queueing_ack_app (struct ietf_full_conn *conn,
  " codepoint in the IP header SHOULD be acknowledged immediately, to
  " reduce the peer's response time to congestion events.
  */
-            || (ecn == ECN_CE
-                    && lsquic_send_ctl_ecn_turned_on(&conn->ifc_send_ctl))
+            || ecn == ECN_CE
             || (was_missing == WM_MAX_GAP)
             || ((conn->ifc_flags & IFC_ACK_HAD_MISS)
                     && was_missing == WM_SMALLER
@@ -7402,6 +7608,8 @@ process_regular_packet (struct ietf_full_conn *conn,
     int is_rechist_empty;
     unsigned char saved_path_id;
     int is_dcid_changed;
+    /* Decryption removes the authentication tag from pi_data_sz. */
+    const unsigned packet_size = packet_in->pi_data_sz;
 
     if (HETY_RETRY == packet_in->pi_header_type)
     {
@@ -7559,8 +7767,12 @@ process_regular_packet (struct ietf_full_conn *conn,
         {
             if (conn->ifc_cur_path_id != packet_in->pi_path_id)
             {
-                if (0 != on_new_or_unconfirmed_path(conn, packet_in))
+                if ((conn->ifc_flags & IFC_IMMEDIATE_CLOSE_FLAGS)
+                    || 0 != on_new_or_unconfirmed_path(conn, packet_in,
+                                                            packet_size))
                 {
+                    conn->ifc_paths[packet_in->pi_path_id].cop_flags
+                                                        &= ~COP_RESP_PENDING;
                     LSQ_DEBUG("path %hhu invalid, cancel any path response "
                         "on it", packet_in->pi_path_id);
                     conn->ifc_send_flags &= ~(SF_SEND_PATH_RESP
@@ -7631,9 +7843,6 @@ process_regular_packet (struct ietf_full_conn *conn,
             else
                 try_queueing_ack_init_or_hsk(conn, pns);
         }
-        conn->ifc_incoming_ecn <<= 1;
-        conn->ifc_incoming_ecn |=
-                            lsquic_packet_in_ecn(packet_in) != ECN_NOT_ECT;
         ++conn->ifc_ecn_counts_in[pns][ lsquic_packet_in_ecn(packet_in) ];
         if (PNS_APP == pns
                 && (cpath = &conn->ifc_paths[packet_in->pi_path_id],
@@ -7807,7 +8016,7 @@ process_incoming_packet_verneg (struct ietf_full_conn *conn,
                         "supported: ignore");
             return 0;
         }
-        LSQ_DEBUG("version negociation: server switched version from %s to %s",
+        LSQ_DEBUG("version negotiation: server switched version from %s to %s",
         lsquic_ver2str[conn->ifc_u.cli.ifcli_ver_neg.vn_ver],
         lsquic_ver2str[packet_in->pi_version]);
         switch_version(conn, packet_in->pi_version);
@@ -7855,10 +8064,6 @@ ietf_full_conn_ci_packet_in (struct lsquic_conn *lconn,
         return;
     }
 
-    /* Count wire bytes before decryption removes the authentication tag.
-     * Coalesced packets contribute their own size, not the whole datagram.
-     */
-    conn->ifc_paths[packet_in->pi_path_id].cop_bytes_in += packet_in->pi_data_sz;
     CONN_STATS(in.bytes, packet_in->pi_data_sz);
     if (conn->ifc_idle_to)
         lsquic_alarmset_set(&conn->ifc_alset, AL_IDLE,
@@ -7966,8 +8171,6 @@ ietf_full_conn_ci_packet_sent (struct lsquic_conn *lconn,
         lsquic_alarmset_set(&conn->ifc_alset, AL_BLOCKED_KA,
             packet_out->po_sent + (1 + (7 & lsquic_crand_get_nybble(
                                 conn->ifc_enpub->enp_crand))) * 1000000);
-    NPATH2CPATH(packet_out->po_path)->cop_bytes_out +=
-                lsquic_packet_out_sent_sz(&conn->ifc_conn, packet_out);
     conn->ifc_pub.bytes_out += lsquic_packet_out_sent_sz(&conn->ifc_conn,
                                                                 packet_out);
     CONN_STATS(out.packets, 1);
@@ -8123,15 +8326,15 @@ check_or_schedule_mtu_probe (struct ietf_full_conn *conn, lsquic_time_t now)
     /* We don't record frame records for MTU probes as they are never
      * resized, only discarded.
      */
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz,
+                                                            QUIC_FRAME_PING);
     packet_out->po_regen_sz += sz;
-    packet_out->po_frame_types |= 1 << QUIC_FRAME_PING;
     avail = lsquic_packet_out_avail(packet_out);
     if (avail)
     {
         memset(packet_out->po_data + packet_out->po_data_sz, 0, avail);
-        lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, avail);
-        packet_out->po_frame_types |= 1 << QUIC_FRAME_PADDING;
+        lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, avail,
+                                                            QUIC_FRAME_PADDING);
     }
     packet_out->po_flags |= PO_MTU_PROBE;
     lsquic_send_ctl_scheduled_one(&conn->ifc_send_ctl, packet_out);
@@ -8178,6 +8381,8 @@ ietf_full_conn_ci_mtu_probe_acked (struct lsquic_conn *lconn,
                                                                     packet_out);
     LSQ_INFO("update path %hhu MTU to %hu bytes", path_id,
                                                 cpath->cop_path.np_pack_size);
+    if (cpath == CUR_CPATH(conn))
+        lsquic_send_ctl_packet_size_changed(&conn->ifc_send_ctl);
     conn->ifc_mflags &= ~MF_CHECK_MTU_PROBE;
     lsquic_alarmset_set(&conn->ifc_alset, AL_MTU_PROBE,
                 packet_out->po_sent + conn->ifc_enpub->enp_mtu_probe_timer);
@@ -8223,7 +8428,10 @@ ietf_full_conn_ci_retx_timeout (struct lsquic_conn *lconn)
         }
 
     if (resize)
+    {
         lsquic_send_ctl_resize(&conn->ifc_send_ctl);
+        lsquic_send_ctl_packet_size_changed(&conn->ifc_send_ctl);
+    }
     else
         LSQ_DEBUG("RTO occurred, but no MTUs to reset");
 
@@ -8304,12 +8512,17 @@ write_datagram (struct ietf_full_conn *conn)
 {
     struct lsquic_packet_out *packet_out;
     size_t need;
-    int w;
+    int w, is_err;
 
     need = conn->ifc_conn.cn_pf->pf_datagram_frame_size(conn->ifc_min_dg_sz);
-    packet_out = get_writeable_packet(conn, need);
+    packet_out = lsquic_send_ctl_get_packet_for_datagram(&conn->ifc_send_ctl,
+                                        need, CUR_NPATH(conn), &is_err);
     if (!packet_out)
+    {
+        if (is_err)
+            ABORT_ERROR("cannot allocate packet: %s", strerror(errno));
         return 0;
+    }
 
     w = conn->ifc_conn.cn_pf->pf_gen_datagram_frame(
             packet_out->po_data + packet_out->po_data_sz,
@@ -8319,17 +8532,19 @@ write_datagram (struct ietf_full_conn *conn)
     if (w < 0)
     {
         LSQ_DEBUG("could not generate DATAGRAM frame");
+        lsquic_send_ctl_maybe_cancel_idle_restart(&conn->ifc_send_ctl);
         return 0;
     }
     if (0 != lsquic_packet_out_add_frame(packet_out, conn->ifc_pub.mm, 0,
                         QUIC_FRAME_DATAGRAM, packet_out->po_data_sz, w))
     {
         ABORT_ERROR("adding DATAGRAME frame to packet failed: %d", errno);
+        lsquic_send_ctl_maybe_cancel_idle_restart(&conn->ifc_send_ctl);
         return 0;
     }
     packet_out->po_regen_sz += w;
-    packet_out->po_frame_types |= QUIC_FTBIT_DATAGRAM;
-    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w);
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, w,
+                                                        QUIC_FRAME_DATAGRAM);
     /* XXX The DATAGRAM frame should really be a regen.  Do it when we
      * no longer require these frame types to be at the beginning of the
      * packet.
@@ -8416,6 +8631,37 @@ arm_ping_alarm (struct ietf_full_conn *conn, lsquic_time_t now)
                    conn->ifc_pub.n_special_streams))
         lsquic_alarmset_set(&conn->ifc_alset, AL_PING,
                                                 now + conn->ifc_ping_period);
+}
+
+
+static struct lsquic_packet_out *
+ietf_full_conn_bw_probe_fill (void *conn_ctx, const struct network_path *path)
+{
+    struct ietf_full_conn *const conn = conn_ctx;
+    struct lsquic_packet_out *packet_out;
+    int sz;
+
+    packet_out = lsquic_send_ctl_new_packet_out(&conn->ifc_send_ctl,
+                                                1, PNS_APP, path);
+    if (!packet_out)
+        return NULL;
+
+    sz = conn->ifc_conn.cn_pf->pf_gen_ping_frame(
+                packet_out->po_data + packet_out->po_data_sz,
+                lsquic_packet_out_avail(packet_out));
+    if (sz < 0)
+    {
+        lsquic_packet_out_destroy(packet_out, conn->ifc_enpub,
+                                                    path->np_peer_ctx);
+        ABORT_ERROR("gen_ping_frame failed");
+        return NULL;
+    }
+    lsquic_send_ctl_incr_pack_sz(&conn->ifc_send_ctl, packet_out, sz,
+                                                            QUIC_FRAME_PING);
+    LSQ_DEBUG("wrote PING frame");
+    lsquic_packet_out_zero_pad(packet_out);
+
+    return packet_out;
 }
 
 
@@ -8582,8 +8828,8 @@ ietf_full_conn_ci_tick (struct lsquic_conn *lconn, lsquic_time_t now)
             process_crypto_stream_write_events(conn);
         if (!(conn->ifc_mflags & MF_DOING_0RTT))
         {
-            lsquic_send_ctl_maybe_app_limited(&conn->ifc_send_ctl,
-                                                            CUR_NPATH(conn));
+            lsquic_send_ctl_maybe_app_limited(&conn->ifc_send_ctl, now,
+                                              CUR_NPATH(conn), NULL, NULL);
             goto end_write;
         }
     }
@@ -8614,7 +8860,16 @@ ietf_full_conn_ci_tick (struct lsquic_conn *lconn, lsquic_time_t now)
     if (!TAILQ_EMPTY(&conn->ifc_pub.write_streams))
         process_streams_write_events(conn, 0);
 
-    lsquic_send_ctl_maybe_app_limited(&conn->ifc_send_ctl, CUR_NPATH(conn));
+    /* Do not fill extra packets before handshake completion or while the
+     * connection is closing.
+     */
+    if ((conn->ifc_conn.cn_flags & LSCONN_HANDSHAKE_DONE)
+        && !(conn->ifc_flags & (IFC_CLOSING|IFC_IMMEDIATE_CLOSE_FLAGS)))
+        lsquic_send_ctl_maybe_app_limited(&conn->ifc_send_ctl, now,
+                        CUR_NPATH(conn), ietf_full_conn_bw_probe_fill, conn);
+    else
+        lsquic_send_ctl_maybe_app_limited(&conn->ifc_send_ctl, now,
+                        CUR_NPATH(conn), NULL, NULL);
 
   end_write:
     if ((conn->ifc_flags & IFC_CLOSING)
@@ -8820,7 +9075,7 @@ ietf_full_conn_ci_abort_error (struct lsquic_conn *lconn, int is_app,
     const char *err_str, *percent;
     char err_buf[0x100];
 
-    if (conn->ifc_error.u.err != 0)
+    if (conn->ifc_mflags & MF_ERROR_CODE_SET)
         return;
     percent = strchr(fmt, '%');
     if (percent)
@@ -8903,7 +9158,7 @@ ietf_full_conn_ci_record_addrs (struct lsquic_conn *lconn, void *peer_ctx,
 {
     struct ietf_full_conn *conn = (struct ietf_full_conn *) lconn;
     struct network_path *path;
-    struct conn_path *copath, *first_unused, *first_retired;
+    struct conn_path *copath, *first_unused, *first_retired, *first_unconfirmed;
     unsigned path_id;
 
     path = &conn->ifc_paths[conn->ifc_cur_path_id].cop_path;
@@ -8915,6 +9170,7 @@ ietf_full_conn_ci_record_addrs (struct lsquic_conn *lconn, void *peer_ctx,
 
     first_unused = NULL;
     first_retired = NULL;
+    first_unconfirmed = NULL;
     for (copath = conn->ifc_paths; copath < conn->ifc_paths + N_PATHS;
                                                                     ++copath)
     {
@@ -8930,17 +9186,19 @@ ietf_full_conn_ci_record_addrs (struct lsquic_conn *lconn, void *peer_ctx,
                 && (conn->ifc_used_paths & (1 << path_id))
                 && (copath->cop_flags & COP_RETIRED))
                 first_retired = copath;
+            if (!first_unconfirmed && path_id != conn->ifc_cur_path_id
+                && !(copath->cop_flags & (COP_INITIALIZED | COP_VALIDATED)))
+                first_unconfirmed = copath;
         }
         else if (!first_unused)
             first_unused = copath;
     }
 
-    if (!first_unused && first_retired)
+    if (!first_unused)
     {
-        path_id = first_retired - conn->ifc_paths;
-        LSQ_DEBUG("reclaim retired path ID %u", path_id);
-        wipe_path(conn, path_id);
-        first_unused = first_retired;
+        first_unused = first_retired ? first_retired : first_unconfirmed;
+        if (first_unused)
+            wipe_path(conn, first_unused - conn->ifc_paths);
     }
 
     if (!first_unused)
@@ -9021,7 +9279,8 @@ ietf_full_conn_ci_set_param (lsquic_conn_t *lconn, enum lsquic_conn_param param,
 {
     struct ietf_full_conn *conn = (struct ietf_full_conn *) lconn;
     uint64_t rate;
-    int enable_bw_sampler;
+    enum lsquic_cc cc_algo;
+    int enable_bw_sampler, bbr3_loss_mode;
 
     switch (param)
     {
@@ -9040,6 +9299,19 @@ ietf_full_conn_ci_set_param (lsquic_conn_t *lconn, enum lsquic_conn_param param,
         LSQ_INFO("bw sampler %s",
                  enable_bw_sampler ? "enabled" : "disabled");
         return 0;
+    case LSQCP_CC_ALGO:
+        if (value_len != sizeof(enum lsquic_cc))
+            return -1;
+        memcpy(&cc_algo, value, sizeof(cc_algo));
+        return lsquic_send_ctl_set_cc_algo(&conn->ifc_send_ctl, cc_algo);
+    case LSQCP_BBR3_LOSS_MODE:
+        if (value_len != sizeof(int))
+            return -1;
+        memcpy(&bbr3_loss_mode, value, sizeof(bbr3_loss_mode));
+        if (bbr3_loss_mode < 0)
+            return -1;
+        return lsquic_send_ctl_set_bbr3_loss_mode(&conn->ifc_send_ctl,
+                                                    bbr3_loss_mode);
     default:
         return -1;
     }
@@ -9052,7 +9324,8 @@ ietf_full_conn_ci_get_param (lsquic_conn_t *lconn, enum lsquic_conn_param param,
 {
     struct ietf_full_conn *conn = (struct ietf_full_conn *) lconn;
     uint64_t rate;
-    int enable_bw_sampler;
+    enum lsquic_cc cc_algo;
+    int enable_bw_sampler, bbr3_loss_mode;
 
     switch (param)
     {
@@ -9070,6 +9343,23 @@ ietf_full_conn_ci_get_param (lsquic_conn_t *lconn, enum lsquic_conn_param param,
                 lsquic_send_ctl_bw_sampler_enabled(&conn->ifc_send_ctl);
         memcpy(value, &enable_bw_sampler, sizeof(enable_bw_sampler));
         *value_len = sizeof(enable_bw_sampler);
+        return 0;
+    case LSQCP_CC_ALGO:
+        if (*value_len < sizeof(enum lsquic_cc))
+            return -1;
+        cc_algo = lsquic_send_ctl_get_cc_algo(&conn->ifc_send_ctl);
+        memcpy(value, &cc_algo, sizeof(cc_algo));
+        *value_len = sizeof(cc_algo);
+        return 0;
+    case LSQCP_BBR3_LOSS_MODE:
+        if (*value_len < sizeof(int))
+            return -1;
+        bbr3_loss_mode =
+                lsquic_send_ctl_get_bbr3_loss_mode(&conn->ifc_send_ctl);
+        if (bbr3_loss_mode < 0)
+            return -1;
+        memcpy(value, &bbr3_loss_mode, sizeof(bbr3_loss_mode));
+        *value_len = sizeof(bbr3_loss_mode);
         return 0;
     default:
         return -1;
@@ -9339,55 +9629,6 @@ on_setting (void *ctx, uint64_t setting_id, uint64_t value)
 
 
 static void
-on_goaway_server_27 (void *ctx, uint64_t stream_id)
-{
-    struct ietf_full_conn *const conn = ctx;
-    ABORT_QUIETLY(1, HEC_FRAME_UNEXPECTED,
-                                    "client should not send GOAWAY frames");
-}
-
-
-static void
-on_goaway_client_27 (void *ctx, uint64_t stream_id)
-{
-    struct ietf_full_conn *const conn = ctx;
-    struct lsquic_stream *stream;
-    struct lsquic_hash_elem *el;
-    enum stream_id_type sit;
-
-    sit = stream_id & SIT_MASK;
-    if (sit != SIT_BIDI_CLIENT)
-    {
-        ABORT_QUIETLY(1, HEC_ID_ERROR,
-                            "stream ID %"PRIu64" in GOAWAY frame", stream_id);
-        return;
-    }
-
-    if (conn->ifc_conn.cn_flags & LSCONN_PEER_GOING_AWAY)
-    {
-        LSQ_DEBUG("ignore duplicate GOAWAY frame");
-        return;
-    }
-
-    conn->ifc_conn.cn_flags |= LSCONN_PEER_GOING_AWAY;
-    LSQ_DEBUG("received GOAWAY frame, last good stream ID: %"PRIu64, stream_id);
-    if (conn->ifc_enpub->enp_stream_if->on_goaway_received)
-        conn->ifc_enpub->enp_stream_if->on_goaway_received(&conn->ifc_conn);
-
-    for (el = lsquic_hash_first(conn->ifc_pub.all_streams); el;
-                             el = lsquic_hash_next(conn->ifc_pub.all_streams))
-    {
-        stream = lsquic_hashelem_getdata(el);
-        if (stream->id > stream_id
-                            && (stream->id & SIT_MASK) == SIT_BIDI_CLIENT)
-        {
-            lsquic_stream_received_goaway(stream);
-        }
-    }
-}
-
-
-static void
 on_goaway_client (void *ctx, uint64_t stream_id)
 {
     struct ietf_full_conn *const conn = ctx;
@@ -9618,29 +9859,6 @@ on_frame_error (void *ctx, unsigned code, uint64_t frame_type)
 }
 
 
-static const struct hcsi_callbacks hcsi_callbacks_server_27 =
-{
-    .on_cancel_push         = on_cancel_push_server,
-    .on_max_push_id         = on_max_push_id,
-    .on_settings_frame      = on_settings_frame,
-    .on_setting             = on_setting,
-    .on_goaway              = on_goaway_server_27,
-    .on_frame_error         = on_frame_error,
-    .on_priority_update     = on_priority_update_server,
-};
-
-static const struct hcsi_callbacks hcsi_callbacks_client_27 =
-{
-    .on_cancel_push         = on_cancel_push_client,
-    .on_max_push_id         = on_max_push_id_client,
-    .on_settings_frame      = on_settings_frame,
-    .on_setting             = on_setting,
-    .on_goaway              = on_goaway_client_27,
-    .on_frame_error         = on_frame_error,
-    .on_priority_update     = on_priority_update_client,
-};
-
-
 static const struct hcsi_callbacks hcsi_callbacks_server_29 =
 {
     .on_cancel_push         = on_cancel_push_server,
@@ -9672,28 +9890,10 @@ hcsi_on_new (void *stream_if_ctx, struct lsquic_stream *stream)
 
     conn->ifc_mflags |= MF_HAVE_HCSI;
 
-    switch ((!!(conn->ifc_flags & IFC_SERVER) << 8) | conn->ifc_conn.cn_version)
-    {
-        case (0 << 8) | LSQVER_ID27:
-            callbacks = &hcsi_callbacks_client_27;
-            break;
-        case (1 << 8) | LSQVER_ID27:
-            callbacks = &hcsi_callbacks_server_27;
-            break;
-        case (0 << 8) | LSQVER_ID29:
-        case (0 << 8) | LSQVER_I001:
-        case (0 << 8) | LSQVER_I002:
-            callbacks = &hcsi_callbacks_client_29;
-            break;
-        default:
-            assert(0);
-            /* fallthru */
-        case (1 << 8) | LSQVER_ID29:
-        case (1 << 8) | LSQVER_I001:
-        case (1 << 8) | LSQVER_I002:
-            callbacks = &hcsi_callbacks_server_29;
-            break;
-    }
+    if (conn->ifc_flags & IFC_SERVER)
+        callbacks = &hcsi_callbacks_server_29;
+    else
+        callbacks = &hcsi_callbacks_client_29;
     lsquic_hcsi_reader_init(&conn->ifc_hcsi.reader, &conn->ifc_conn,
                                                             callbacks, conn);
     lsquic_stream_wantread(stream, 1);
@@ -10310,217 +10510,12 @@ test_path_init_failure (void)
     packet_in.pi_dcid = conn.ifc_conn.cn_cces[0].cce_cid;
 
     /* A fresh SCID requires a new peer DCID, but none is available. */
-    assert(-1 == on_new_or_unconfirmed_path(&conn, &packet_in));
+    assert(-1 == on_new_or_unconfirmed_path(&conn, &packet_in,
+                                                        packet_in.pi_data_sz));
     assert(conn.ifc_used_paths == (1 << 0));
     assert(conn.ifc_pending_paths == 0);
     assert(!(conn.ifc_send_flags & (SF_SEND_PATH_RESP << 1)));
     assert(find_unused_path(&conn) == &conn.ifc_paths[1]);
-}
-
-
-static void
-test_path_response_padding (void)
-{
-    const struct {
-        uint64_t bytes_in, bytes_out;
-        unsigned queued, expected;
-    } cases[] = {
-        {   36,    0,    0,   45 },
-        { 1199,    0, 1252, 1252 },
-        {  400,    0,    0, 1200 },
-        {  400,    1,    0,   45 },
-        { 1200, 2400,    0, 1200 },
-        { 1200, 2401,    0,   45 },
-        { 1200, 1148, 1252, 1200 },
-        { 1200, 1149, 1252,   45 },
-        { 1200, 3600,    0,   45 },
-        { UINT64_C(1) << 32, (UINT64_C(3) << 32) - 1200, 0, 1200 },
-    };
-    struct ietf_full_conn conn;
-    struct lsquic_packet_in packet_in;
-    struct lsquic_packet_out packets[3], *packet_out;
-    unsigned char data[1252], challenge[9];
-    uint64_t response;
-    unsigned validated, is_challenge, i, j, overhead, expected;
-    int len;
-
-    for (validated = 0; validated < 2; ++validated)
-        for (is_challenge = 0; is_challenge < 2; ++is_challenge)
-            for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
-            {
-                memset(&conn, 0, sizeof(conn));
-                memset(&packet_in, 0, sizeof(packet_in));
-                memset(packets, 0, sizeof(packets));
-                conn.ifc_conn.cn_flags = LSCONN_IETF | LSCONN_HANDSHAKE_DONE;
-                conn.ifc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
-                conn.ifc_conn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
-                conn.ifc_flags = IFC_SERVER;
-                conn.ifc_mig_path_id = 1;
-                conn.ifc_paths[0].cop_flags = COP_VALIDATED;
-                if (validated)
-                    conn.ifc_paths[1].cop_flags = COP_VALIDATED;
-                conn.ifc_paths[1].cop_bytes_in = cases[i].bytes_in;
-                conn.ifc_paths[1].cop_bytes_out = cases[i].bytes_out;
-                conn.ifc_paths[0].cop_path.np_dcid.len = 16;
-                conn.ifc_paths[1].cop_path.np_dcid.len = 16;
-
-                TAILQ_INIT(&conn.ifc_send_ctl.sc_scheduled_packets);
-                for (j = 0; j < 3; ++j)
-                {
-                    packet_out = &packets[j];
-                    packet_out->po_path = &conn.ifc_paths[j != 0].cop_path;
-                    packet_out->po_header_type = HETY_SHORT;
-                    packet_out->po_flags = PO_CONN_ID;
-                    lsquic_packet_out_set_packno_bits(packet_out, IQUIC_PACKNO_LEN_3);
-                    lsquic_packet_out_set_pns(packet_out, PNS_APP);
-                    overhead = lsquic_packet_out_total_sz(&conn.ifc_conn, packet_out);
-                    if (j == 0)
-                        packet_out->po_data_sz = 1252 - overhead;
-                    else if (j == 1 && cases[i].queued)
-                        packet_out->po_data_sz = cases[i].queued - overhead;
-                    else if (j == 1)
-                        continue;
-                    else
-                    {
-                        packet_out->po_data = data;
-                        packet_out->po_n_alloc = sizeof(data) - overhead;
-                    }
-                    TAILQ_INSERT_TAIL(&conn.ifc_send_ctl.sc_scheduled_packets,
-                                                            packet_out, po_next);
-                }
-
-                packet_out = &packets[2];
-                if (is_challenge)
-                    generate_path_chal_frame(&conn, 0, 1);
-                else
-                {
-                    packet_in.pi_path_id = 1;
-                    len = conn.ifc_conn.cn_pf->pf_gen_path_chal_frame(challenge,
-                                                            sizeof(challenge), i);
-                    assert(len == sizeof(challenge));
-                    assert(sizeof(challenge) == process_path_challenge_frame(&conn,
-                                            &packet_in, challenge, len));
-                    generate_path_resp_frame(&conn, 0, 1);
-                    assert(!(conn.ifc_send_flags & (SF_SEND_PATH_RESP << 1)));
-                    assert(packet_out->po_frame_types & QUIC_FTBIT_PATH_RESPONSE);
-                    assert(len == conn.ifc_conn.cn_pf->pf_parse_path_resp_frame(data,
-                                            packet_out->po_data_sz, &response));
-                    assert(response == i);
-                }
-                expected = validated ? 1252 : cases[i].expected;
-                assert(lsquic_packet_out_total_sz(&conn.ifc_conn, packet_out)
-                                                                    == expected);
-                assert(!!(packet_out->po_frame_types & QUIC_FTBIT_PADDING)
-                                                            == (expected >= 1200));
-                if (is_challenge)
-                    assert(!!(conn.ifc_paths[1].cop_flags & COP_ALLOW_MTU_PADDING)
-                                                            == (expected >= 1200));
-            }
-}
-
-
-static int
-test_packet_strip_tag (struct ietf_full_conn *UNUSED_conn,
-                                        struct lsquic_packet_in *packet_in)
-{
-    packet_in->pi_data_sz -= IQUIC_TAG_LEN;
-    return 0;
-}
-
-
-static void
-test_path_received_bytes (void)
-{
-    struct ietf_full_conn conn;
-    struct lsquic_packet_in packet_in;
-
-    memset(&conn, 0, sizeof(conn));
-    memset(&packet_in, 0, sizeof(packet_in));
-    conn.ifc_used_paths = 1 << 1;
-    conn.ifc_process_incoming_packet = test_packet_strip_tag;
-    packet_in.pi_path_id = 1;
-    packet_in.pi_pkt_size = 1199;
-    packet_in.pi_data_sz = 600;
-    ietf_full_conn_ci_packet_in(&conn.ifc_conn, &packet_in);
-    assert(packet_in.pi_data_sz == 600 - IQUIC_TAG_LEN);
-    assert(conn.ifc_paths[1].cop_bytes_in == 600);
-    packet_in.pi_data_sz = 599;
-    ietf_full_conn_ci_packet_in(&conn.ifc_conn, &packet_in);
-    assert(conn.ifc_paths[1].cop_bytes_in == 1199);
-    assert(conn.ifc_paths[0].cop_bytes_in == 0);
-    conn.ifc_paths[1].cop_bytes_out = 1252;
-    wipe_path(&conn, 1);
-    assert(conn.ifc_paths[1].cop_bytes_in == 0);
-    assert(conn.ifc_paths[1].cop_bytes_out == 0);
-}
-
-
-static void
-test_path_sent_bytes (void)
-{
-    struct ietf_full_conn conn;
-    struct lsquic_engine_public enpub;
-    struct lsquic_packet_out *packet_out;
-    struct conn_path *path;
-
-    memset(&conn, 0, sizeof(conn));
-    memset(&enpub, 0, sizeof(enpub));
-    conn.ifc_conn.cn_cces = conn.ifc_cces;
-    conn.ifc_conn.cn_flags |= LSCONN_IETF | LSCONN_HANDSHAKE_DONE;
-    conn.ifc_conn.cn_version = LSQVER_I001;
-    conn.ifc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
-    conn.ifc_conn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
-    conn.ifc_enpub = &enpub;
-    lsquic_engine_init_settings(&enpub.enp_settings, 0);
-    enpub.enp_settings.es_cc_algo = 1;
-    enpub.enp_settings.es_pace_packets = 0;
-    assert(0 == lsquic_mm_init(&enpub.enp_mm));
-    lsquic_alarmset_init(&conn.ifc_alset, &conn.ifc_conn);
-    path = &conn.ifc_paths[1];
-    path->cop_path.np_pack_size = 1252;
-    path->cop_path.np_dcid.len = 16;
-    path->cop_bytes_in = 800;
-    conn.ifc_pub.mm = &enpub.enp_mm;
-    conn.ifc_pub.lconn = &conn.ifc_conn;
-    conn.ifc_pub.enpub = &enpub;
-    conn.ifc_pub.send_ctl = &conn.ifc_send_ctl;
-    conn.ifc_pub.path = &path->cop_path;
-    conn.ifc_pub.packet_out_malo =
-                        lsquic_malo_create(sizeof(struct lsquic_packet_out));
-    assert(conn.ifc_pub.packet_out_malo);
-    lsquic_send_ctl_init(&conn.ifc_send_ctl, &conn.ifc_alset, &enpub,
-                        &conn.ifc_u.cli.ifcli_ver_neg, &conn.ifc_pub, SC_IETF);
-
-    generate_path_resp_frame(&conn, 0, 1);
-    packet_out = ietf_full_conn_ci_next_packet_to_send(&conn.ifc_conn, NULL);
-    assert(packet_out);
-    assert(lsquic_packet_out_total_sz(&conn.ifc_conn, packet_out) == 1252);
-    ietf_full_conn_ci_packet_not_sent(&conn.ifc_conn, packet_out);
-    assert(path->cop_bytes_out == 0);
-
-    generate_path_resp_frame(&conn, 0, 1);
-    packet_out = TAILQ_LAST(&conn.ifc_send_ctl.sc_scheduled_packets,
-                                                        lsquic_packets_tailq);
-    assert(!(packet_out->po_frame_types & QUIC_FTBIT_PADDING));
-    packet_out = ietf_full_conn_ci_next_packet_to_send(&conn.ifc_conn, NULL);
-    assert(packet_out);
-    ietf_full_conn_ci_packet_sent(&conn.ifc_conn, packet_out);
-    assert(path->cop_bytes_out == 1252);
-    assert(conn.ifc_paths[0].cop_bytes_out == 0);
-
-    path->cop_bytes_in = 1600;
-    packet_out = TAILQ_FIRST(&conn.ifc_send_ctl.sc_scheduled_packets);
-    assert(packet_out);
-    assert(maybe_pad_packet(&conn, packet_out));
-    packet_out = ietf_full_conn_ci_next_packet_to_send(&conn.ifc_conn, NULL);
-    assert(packet_out);
-    ietf_full_conn_ci_packet_sent(&conn.ifc_conn, packet_out);
-    assert(path->cop_bytes_out == 2504);
-    assert(conn.ifc_pub.bytes_out == 2504);
-
-    lsquic_send_ctl_cleanup(&conn.ifc_send_ctl);
-    lsquic_malo_destroy(conn.ifc_pub.packet_out_malo);
-    lsquic_mm_cleanup(&enpub.enp_mm);
 }
 
 
@@ -10533,9 +10528,6 @@ lsquic_ietf_full_conn_test_path (void)
     struct lsquic_packet_in packet_in;
     unsigned path_id, i;
 
-    test_path_response_padding();
-    test_path_received_bytes();
-    test_path_sent_bytes();
     test_pending_path_after_switch();
     test_path_validation_timeout(TEST_PATH_RETIRED_CID);
     test_path_validation_timeout(TEST_PATH_UNIQUE_CID);
@@ -10619,6 +10611,8 @@ lsquic_ietf_full_conn_test_path (void)
 
     conn.ifc_flags = 0;
     conn.ifc_used_paths = (1 << N_PATHS) - 1;
+    for (i = 0; i < N_PATHS; ++i)
+        conn.ifc_paths[i].cop_flags |= COP_INITIALIZED;
     path_id = ietf_full_conn_ci_record_addrs(&conn.ifc_conn, NULL,
                     (struct sockaddr *) &local, (struct sockaddr *) &peer_a);
     assert(path_id == 0);
@@ -10709,6 +10703,1114 @@ lsquic_ietf_full_conn_test_ping_alarm (unsigned results[4])
                         !!lsquic_alarmset_is_set(&conn.ifc_alset, AL_PING);
 
     lsquic_hash_destroy(conn.ifc_pub.all_streams);
+}
+
+
+static void
+run_send_ctl_test (unsigned flags, void (*test)(struct ietf_full_conn *))
+{
+    struct ietf_full_conn conn;
+    struct lsquic_engine_public enpub;
+    struct ver_neg ver_neg = { 0 };
+
+    memset(&conn, 0, sizeof(conn));
+    memset(&enpub, 0, sizeof(enpub));
+    conn.ifc_conn.cn_cces = conn.ifc_cces;
+    conn.ifc_conn.cn_n_cces = sizeof(conn.ifc_cces) / sizeof(conn.ifc_cces[0]);
+    conn.ifc_conn.cn_cces_mask = 1;
+    conn.ifc_conn.cn_flags = LSCONN_IETF | LSCONN_HANDSHAKE_DONE;
+    if (flags & LSENG_SERVER)
+        conn.ifc_conn.cn_flags |= LSCONN_SERVER;
+    conn.ifc_flags = flags;
+    conn.ifc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
+    conn.ifc_conn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
+    conn.ifc_enpub = &enpub;
+    lsquic_engine_init_settings(&enpub.enp_settings, flags);
+    conn.ifc_settings = &enpub.enp_settings;
+    lsquic_mm_init(&enpub.enp_mm);
+    conn.ifc_pub.mm = &enpub.enp_mm;
+    conn.ifc_pub.enpub = &enpub;
+    conn.ifc_pub.lconn = &conn.ifc_conn;
+    conn.ifc_pub.path = CUR_NPATH(&conn);
+    conn.ifc_paths[0].cop_path.np_pack_size = 1370;
+    conn.ifc_pub.packet_out_malo =
+                        lsquic_malo_create(sizeof(struct lsquic_packet_out));
+    assert(conn.ifc_pub.packet_out_malo);
+    lsquic_alarmset_init(&conn.ifc_alset, &conn.ifc_conn);
+    lsquic_send_ctl_init(&conn.ifc_send_ctl, &conn.ifc_alset, &enpub,
+                                    &ver_neg, &conn.ifc_pub, SC_IETF);
+    conn.ifc_send_ctl.sc_flags &= ~SC_PACE;
+    lsquic_send_ctl_path_validated(&conn.ifc_send_ctl);
+    test(&conn);
+    lsquic_send_ctl_cleanup(&conn.ifc_send_ctl);
+    lsquic_malo_destroy(conn.ifc_pub.packet_out_malo);
+    lsquic_mm_cleanup(&enpub.enp_mm);
+}
+
+
+static void
+test_scheduled_cc (struct ietf_full_conn *conn)
+{
+    unsigned i;
+
+    for (i = 0; i < 2; ++i)
+    {
+        /* Both writers acquire an empty scheduled packet before adding
+         * their frame.  Repeating the write must not count it twice.
+         */
+        if (i == 0)
+        {
+            generate_max_data_frame(conn);
+            assert(conn->ifc_send_ctl.sc_n_scheduled_cc == 1);
+            generate_max_data_frame(conn);
+        }
+        else
+        {
+            generate_streams_blocked_frame(conn, SD_BIDI);
+            assert(conn->ifc_send_ctl.sc_n_scheduled_cc == 1);
+            generate_streams_blocked_frame(conn, SD_BIDI);
+        }
+        assert(conn->ifc_send_ctl.sc_n_scheduled == 1);
+        assert(conn->ifc_send_ctl.sc_n_scheduled_cc == 1);
+        lsquic_send_ctl_drop_scheduled(&conn->ifc_send_ctl);
+        assert(conn->ifc_send_ctl.sc_n_scheduled_cc == 0);
+    }
+}
+
+
+void
+lsquic_ietf_full_conn_test_scheduled_cc (unsigned flags)
+{
+    run_send_ctl_test(flags, test_scheduled_cc);
+}
+
+
+static void
+test_queued_fin_reset (struct ietf_full_conn *conn)
+{
+    static const struct lsquic_stream_if stream_if;
+    struct lsquic_conn_public *const pub = &conn->ifc_pub;
+    struct lsquic_send_ctl *const ctl = &conn->ifc_send_ctl;
+    struct ack_info ack = { .pns = PNS_APP, .n_ranges = 1 };
+    struct lsquic_packet_out *packet;
+    struct lsquic_stream *stream;
+    lsquic_stream_id_t stream_id;
+    uint64_t final_size, error_code;
+    int len;
+
+    conn->ifc_conn.cn_if = &ietf_full_conn_iface;
+    conn->ifc_enpub->enp_flags |= ENPUB_PROC;
+    conn->ifc_pii = &orig_prio_iter_if;
+    pub->send_ctl = ctl;
+#if LSQUIC_CONN_STATS
+    pub->conn_stats = &conn->ifc_stats;
+#endif
+    TAILQ_INIT(&pub->sending_streams);
+    TAILQ_INIT(&pub->write_streams);
+    TAILQ_INIT(&pub->read_streams);
+    TAILQ_INIT(&pub->service_streams);
+    lsquic_conn_cap_init(&pub->conn_cap, 0x4000);
+    stream = lsquic_stream_new(4, pub, &stream_if, NULL, 0x4000, 0x4000,
+                                                                    SCF_IETF);
+    assert(stream);
+    assert(8 == lsquic_stream_write(stream, "response", 8));
+    assert(0 == lsquic_stream_shutdown(stream, 1));
+    assert(stream->stream_flags & STREAM_FIN_SENT);
+    assert(ctl->sc_n_scheduled == 1);
+
+    lsquic_stream_stop_sending_in(stream, 12345);
+    assert(ctl->sc_n_scheduled == 0);
+    assert(stream->n_unacked == 0);
+    process_streams_ready_to_send(conn);
+    assert(ctl->sc_n_scheduled == 1);
+    packet = lsquic_send_ctl_next_packet_to_send(ctl, 0);
+    assert(packet && packet->po_frame_types == QUIC_FTBIT_RST_STREAM);
+    assert(packet->po_data[0] == 0x04);  /* RESET_STREAM */
+    len = conn->ifc_conn.cn_pf->pf_parse_rst_frame(packet->po_data,
+                    packet->po_data_sz, &stream_id, &final_size, &error_code);
+    assert(len == packet->po_data_sz);
+    assert(stream_id == 4 && final_size == 8 && error_code == 12345);
+
+    ack.ranges[0].low = ack.ranges[0].high = packet->po_packno;
+    packet->po_sent = 1000;
+    assert(0 == lsquic_send_ctl_sent_packet(ctl, packet));
+    assert(stream->n_unacked == 1);
+    assert(0 == lsquic_send_ctl_got_ack(ctl, &ack, 2000, 2000));
+    assert(stream->n_unacked == 0);
+    assert(stream->stream_flags & STREAM_RST_ACKED);
+    lsquic_stream_destroy(stream);
+}
+
+
+void
+lsquic_ietf_full_conn_test_queued_fin_reset (void)
+{
+    run_send_ctl_test(LSENG_SERVER, test_queued_fin_reset);
+}
+
+
+/* The decrypter stub removes the tag just as the real decrypter does. */
+static enum dec_packin
+path_test_decrypt (enc_session_t *UNUSED_session,
+        struct lsquic_engine_public *UNUSED_enpub,
+        const struct lsquic_conn *UNUSED_lconn, struct lsquic_packet_in *packet)
+{
+    if (packet->pi_data[0] == 0xFF)
+        return DECPI_BADCRYPT;
+    assert(packet->pi_data_sz >= 16);
+    packet->pi_data_sz -= 16;
+    packet->pi_flags |= PI_DECRYPTED | (ENC_LEV_APP << PIBIT_ENC_LEV_SHIFT);
+    return DECPI_OK;
+}
+
+
+struct path_probe_test
+{
+    struct ietf_full_conn            ppt_conn;
+    struct lsquic_engine_public      ppt_enpub;
+    struct ver_neg                  ppt_ver_neg;
+    struct enc_session_funcs_common ppt_esf;
+};
+
+
+static void
+path_test_init (struct path_probe_test *test, unsigned flags, unsigned mtu)
+{
+    struct ietf_full_conn *const conn = &test->ppt_conn;
+    struct lsquic_engine_public *const enpub = &test->ppt_enpub;
+    unsigned i;
+
+    memset(test, 0, sizeof(*test));
+    conn->ifc_conn.cn_cces = conn->ifc_cces;
+    conn->ifc_conn.cn_n_cces = sizeof(conn->ifc_cces)
+                                                / sizeof(conn->ifc_cces[0]);
+    conn->ifc_conn.cn_cces_mask = 1;
+    conn->ifc_cces[0].cce_flags = CCE_USED | CCE_SEQNO;
+    conn->ifc_cces[0].cce_cid.len = 8;
+    conn->ifc_conn.cn_flags = LSCONN_IETF | LSCONN_HANDSHAKE_DONE;
+    if (flags & LSENG_SERVER)
+        conn->ifc_conn.cn_flags |= LSCONN_SERVER;
+    conn->ifc_flags = flags | IFC_DCID_SET;
+    conn->ifc_conn.cn_version = LSQVER_I001;
+    conn->ifc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
+    test->ppt_esf = lsquic_enc_session_common_ietf_v1;
+    test->ppt_esf.esf_decrypt_packet = path_test_decrypt;
+    conn->ifc_conn.cn_esf_c = &test->ppt_esf;
+    conn->ifc_enpub = enpub;
+    lsquic_engine_init_settings(&enpub->enp_settings, flags);
+    enpub->enp_flags |= ENPUB_CAN_SEND;
+    enpub->enp_settings.es_base_plpmtu = mtu;
+    conn->ifc_max_udp_payload = mtu;
+    conn->ifc_settings = &enpub->enp_settings;
+    lsquic_mm_init(&enpub->enp_mm);
+    conn->ifc_pub.mm = &enpub->enp_mm;
+    conn->ifc_pub.enpub = enpub;
+    conn->ifc_pub.lconn = &conn->ifc_conn;
+    conn->ifc_pub.path = CUR_NPATH(conn);
+    conn->ifc_used_paths = 3;
+    conn->ifc_mig_path_id = 1;
+    for (i = 0; i < 2; ++i)
+    {
+        conn->ifc_paths[i].cop_path.np_path_id = i;
+        conn->ifc_paths[i].cop_path.np_pack_size = mtu;
+        conn->ifc_paths[i].cop_path.np_dcid.len = 8;
+        NP_LOCAL_SA(&conn->ifc_paths[i].cop_path)->sa_family = AF_INET;
+        NP_PEER_SA(&conn->ifc_paths[i].cop_path)->sa_family = AF_INET;
+    }
+    conn->ifc_paths[0].cop_flags = COP_VALIDATED | COP_INITIALIZED;
+    conn->ifc_pub.packet_out_malo =
+                        lsquic_malo_create(sizeof(struct lsquic_packet_out));
+    assert(conn->ifc_pub.packet_out_malo);
+    lsquic_alarmset_init(&conn->ifc_alset, &conn->ifc_conn);
+    lsquic_alarmset_init_alarm(&conn->ifc_alset, AL_ACK_APP,
+                                                    ack_alarm_expired, conn);
+    lsquic_alarmset_init_alarm(&conn->ifc_alset, AL_PATH_CHAL_1,
+                                            path_chal_alarm_expired, conn);
+    lsquic_send_ctl_init(&conn->ifc_send_ctl, &conn->ifc_alset, enpub,
+                                &test->ppt_ver_neg, &conn->ifc_pub, SC_IETF);
+    conn->ifc_send_ctl.sc_flags &= ~SC_PACE;
+    lsquic_send_ctl_path_validated(&conn->ifc_send_ctl);
+    lsquic_rechist_init(&conn->ifc_rechist[PNS_APP], 0, 0);
+    conn->ifc_max_retx_since_last_ack = 2;
+    conn->ifc_max_ack_delay = ACK_TIMEOUT;
+}
+
+
+static void
+path_test_cleanup (struct path_probe_test *test)
+{
+    lsquic_send_ctl_cleanup(&test->ppt_conn.ifc_send_ctl);
+    lsquic_rechist_cleanup(&test->ppt_conn.ifc_rechist[PNS_APP]);
+    lsquic_malo_destroy(test->ppt_conn.ifc_pub.packet_out_malo);
+    lsquic_mm_cleanup(&test->ppt_enpub.enp_mm);
+    free(test->ppt_conn.ifc_errmsg);
+}
+
+
+static void
+path_test_receive (struct ietf_full_conn *conn, unsigned size,
+                                            unsigned packno, int bad_packet)
+{
+    struct lsquic_packet_in packet;
+    unsigned char data[1500];
+
+    assert(size >= 36 && size <= sizeof(data));
+    memset(&packet, 0, sizeof(packet));
+    memset(data, 0, sizeof(data));
+    packet.pi_data = data;
+    packet.pi_data_sz = size;
+    packet.pi_header_sz = 11;
+    packet.pi_header_type = HETY_SHORT;
+    packet.pi_path_id = 1;
+    packet.pi_packno = packno;
+    packet.pi_received = 1000000 + packno;
+    packet.pi_dcid = conn->ifc_cces[0].cce_cid;
+    assert(9 == conn->ifc_conn.cn_pf->pf_gen_path_chal_frame(data + 11,
+                                                        size - 27, packno));
+    if (bad_packet == 1)
+        data[0] = 0xFF;  /* Authentication failure */
+    else if (bad_packet == 2)
+        data[11] = 0x1F; /* Invalid frame */
+    else if (bad_packet == 3)
+        memset(data + 11, 0, size - 27);  /* Only PADDING */
+    else if (bad_packet == 5)
+        data[20] = 0x1F; /* Invalid frame after a valid challenge */
+    else if (bad_packet == 4)
+    {
+        memset(data + 11, 0, size - 27);
+        data[size - 17] = 0x1A;  /* Truncated PATH_CHALLENGE */
+    }
+    assert(0 == process_regular_packet(conn, &packet));
+}
+
+
+static void
+path_test_generate (struct ietf_full_conn *conn)
+{
+    unsigned send;
+
+    /* Exercise the same ordering as the tick function. */
+    for (send = 0; send < N_SEND; ++send)
+        if (conn->ifc_send_flags & (1 << send) & SEND_WITH_FUNCS)
+            send_funcs[send](conn, 2000000);
+}
+
+
+void
+lsquic_ietf_full_conn_test_probe_credit (unsigned flags, unsigned input,
+                                                                unsigned mtu)
+{
+    struct path_probe_test test;
+    struct ietf_full_conn *const conn = &test.ppt_conn;
+    struct conn_path *const path = &conn->ifc_paths[1];
+    struct lsquic_packet_out *packet, *retry;
+    unsigned credit, size, total, count;
+
+    path_test_init(&test, flags, mtu);
+    if (input >= 36)
+    {
+        path_test_receive(conn, input, 1, 0);
+        assert(!(conn->ifc_flags & IFC_ERROR));
+        assert(path->cop_flags & COP_INITIALIZED);
+        credit = path->cop_probe_credit;
+        path_test_receive(conn, input, 1, 0);  /* Duplicate */
+        assert(path->cop_probe_credit == credit);
+        path_test_receive(conn, input, 2, 1);  /* Cannot decrypt */
+        assert(path->cop_probe_credit == credit);
+    }
+    else
+    {
+        /* Artificially tiny credits exercise the allocation threshold. */
+        path->cop_flags = COP_INITIALIZED;
+        credit_path_probes(conn, 1, input);
+        conn->ifc_send_flags |= SF_SEND_PATH_RESP_PATH_1
+                                            | SF_SEND_PATH_CHAL_PATH_1;
+    }
+    if (flags & LSENG_SERVER)
+        assert(path->cop_probe_credit == 3 * input);
+    else
+        assert(path->cop_probe_credit == 0);
+
+    path_test_generate(conn);
+    if ((flags & LSENG_SERVER) && input == 400)
+    {
+        /* Both probes must fit before padding spends the final credit. */
+        assert(conn->ifc_send_ctl.sc_n_scheduled == 1);
+        packet = TAILQ_FIRST(&conn->ifc_send_ctl.sc_scheduled_packets);
+        assert(packet->po_frame_types & QUIC_FTBIT_PATH_CHALLENGE);
+        assert(packet->po_frame_types & QUIC_FTBIT_PATH_RESPONSE);
+        assert(conn->ifc_conn.cn_pf->pf_parse_frame_type(packet->po_data,
+                    packet->po_data_sz) == QUIC_FRAME_PATH_CHALLENGE);
+        assert(conn->ifc_conn.cn_pf->pf_parse_frame_type(packet->po_data + 9,
+                    packet->po_data_sz - 9) == QUIC_FRAME_PATH_RESPONSE);
+        assert(lsquic_packet_out_total_sz(&conn->ifc_conn, packet) == 1200);
+        assert(path->cop_probe_credit == 0);
+        assert(path->cop_n_chals == 1);
+        assert(!(path->cop_flags & (COP_CHAL_PENDING | COP_RESP_PENDING)));
+        assert(!(conn->ifc_send_flags
+                    & (SF_SEND_PATH_CHAL_PATH_1 | SF_SEND_PATH_RESP_PATH_1)));
+        assert(!!(path->cop_flags & COP_CHAL_FULL_SIZE) == (mtu == 1200));
+    }
+    if ((flags & LSENG_SERVER) && input >= 800)
+    {
+        /* A subsequent response shares credit with the queued probes. */
+        assert(conn->ifc_send_ctl.sc_n_scheduled == 1);
+        conn->ifc_send_flags |= SF_SEND_PATH_RESP_PATH_1;
+        path_test_generate(conn);
+    }
+    total = count = 0;
+    TAILQ_FOREACH(packet, &conn->ifc_send_ctl.sc_scheduled_packets, po_next)
+    {
+        size = lsquic_packet_out_total_sz(&conn->ifc_conn, packet);
+        total += size;
+        ++count;
+        if (flags & LSENG_SERVER)
+        {
+            assert(size <= mtu);
+            if (input == 400)
+                assert(size == 1200);
+        }
+    }
+    if (flags & LSENG_SERVER)
+    {
+        assert(total + path->cop_probe_credit == 3 * input);
+        if (input == 36 || input == 399)
+        {
+            assert(count == 1);
+            packet = TAILQ_FIRST(&conn->ifc_send_ctl.sc_scheduled_packets);
+            assert(packet->po_frame_types & QUIC_FTBIT_PATH_RESPONSE);
+            assert(packet->po_frame_types & QUIC_FTBIT_PATH_CHALLENGE);
+        }
+        if (input >= 800)
+            assert(count >= 2);
+        if (input < 10)
+        {
+            assert(count == 0);
+            assert(conn->ifc_send_flags == 0);
+            assert(!ietf_full_conn_ci_is_tickable(&conn->ifc_conn));
+        }
+    }
+    else
+    {
+        assert(count >= 1);
+        packet = TAILQ_FIRST(&conn->ifc_send_ctl.sc_scheduled_packets);
+        assert(lsquic_packet_out_total_sz(&conn->ifc_conn, packet) == mtu);
+    }
+
+    /* Repeated failed sends reuse the charged packet without any refund. */
+    credit = path->cop_probe_credit;
+    packet = ietf_full_conn_ci_next_packet_to_send(&conn->ifc_conn, NULL);
+    if (packet)
+    {
+        ietf_full_conn_ci_packet_not_sent(&conn->ifc_conn, packet);
+        retry = ietf_full_conn_ci_next_packet_to_send(&conn->ifc_conn, NULL);
+        assert(retry == packet);
+        ietf_full_conn_ci_packet_not_sent(&conn->ifc_conn, retry);
+        assert(path->cop_probe_credit == credit);
+    }
+    lsquic_send_ctl_drop_scheduled(&conn->ifc_send_ctl);
+    assert(path->cop_probe_credit == credit);
+    path_test_cleanup(&test);
+}
+
+
+void
+lsquic_ietf_full_conn_test_probe_lifecycle (unsigned flags)
+{
+    struct path_probe_test test;
+    struct ietf_full_conn *const conn = &test.ppt_conn;
+    struct conn_path *const path = &conn->ifc_paths[1];
+    unsigned char response[9];
+    struct lsquic_packet_out *packet;
+    unsigned credit, i;
+
+    /* Congestion must leave requests scheduled, not parked for new credit. */
+    path_test_init(&test, flags, 1200);
+    path_test_receive(conn, 400, 1, 0);
+    conn->ifc_send_ctl.sc_bytes_unacked_all = UINT_MAX;
+    assert(!lsquic_send_ctl_can_send(&conn->ifc_send_ctl));
+    path_test_generate(conn);
+    assert(conn->ifc_send_ctl.sc_n_scheduled == 0);
+    assert(conn->ifc_send_flags & SF_SEND_PATH_CHAL_PATH_1);
+    assert(conn->ifc_send_flags & SF_SEND_PATH_RESP_PATH_1);
+    assert(!(path->cop_flags & (COP_CHAL_PENDING | COP_RESP_PENDING)));
+    assert(path->cop_probe_credit == 1200);
+    conn->ifc_send_ctl.sc_bytes_unacked_all = 0;
+    path_test_generate(conn);
+    assert(conn->ifc_send_ctl.sc_n_scheduled == 1);
+    assert(!(conn->ifc_send_flags
+                    & (SF_SEND_PATH_CHAL_PATH_1 | SF_SEND_PATH_RESP_PATH_1)));
+    assert(path->cop_probe_credit == 0);
+    path_test_cleanup(&test);
+
+    path_test_init(&test, flags, 5000);
+    path_test_receive(conn, 36, 1, 0);
+    generate_path_chal_frame(conn, 2000000, 1);
+    assert(path->cop_n_chals == 1);
+    packet = TAILQ_FIRST(&conn->ifc_send_ctl.sc_scheduled_packets);
+    assert(packet);
+
+    /* Later padding does not reclassify the initial small challenge. */
+    path_test_receive(conn, 400, 2, 0);
+    generate_path_resp_frame(conn, 2000001, 1);
+    assert(lsquic_packet_out_total_sz(&conn->ifc_conn, packet) == 1200);
+    assert(9 == conn->ifc_conn.cn_pf->pf_gen_path_resp_frame(response,
+                                sizeof(response), path->cop_path_chals[0]));
+    path->cop_flags |= COP_RESP_PENDING;
+    conn->ifc_send_flags &= ~SF_SEND_PATH_RESP_PATH_1;
+    assert(9 == process_path_response_frame(conn, NULL, response, 9));
+    assert(conn->ifc_send_flags & SF_SEND_PATH_RESP_PATH_1);
+    assert(!(path->cop_flags & COP_RESP_PENDING));
+    assert(path->cop_flags & COP_VALIDATED);
+    assert(!(path->cop_flags & COP_VALIDATED_MTU));
+    assert(conn->ifc_send_flags & SF_SEND_PATH_CHAL_PATH_1);
+    assert(path->cop_n_chals == 0);
+
+    /* Validate the MTU with a fresh padded challenge. */
+    lsquic_send_ctl_drop_scheduled(&conn->ifc_send_ctl);
+    generate_path_chal_frame(conn, 2000002, 1);
+    assert(path->cop_n_chals == 1);
+    packet = TAILQ_FIRST(&conn->ifc_send_ctl.sc_scheduled_packets);
+    assert(packet);
+    assert(lsquic_packet_out_total_sz(&conn->ifc_conn, packet) == 5000);
+    assert(9 == conn->ifc_conn.cn_pf->pf_gen_path_resp_frame(response,
+                                sizeof(response), path->cop_path_chals[0]));
+    assert(9 == process_path_response_frame(conn, NULL, response, 9));
+    assert(path->cop_flags & COP_VALIDATED_MTU);
+    assert(!(conn->ifc_send_flags & SF_SEND_PATH_CHAL_PATH_1));
+    path_test_cleanup(&test);
+
+    path_test_init(&test, flags, 1200);
+    path_test_receive(conn, 400, 1, 0);
+    path_test_generate(conn);
+    assert(path->cop_probe_credit == 0);
+    lsquic_send_ctl_drop_scheduled(&conn->ifc_send_ctl);
+    conn->ifc_send_flags |= SF_SEND_PATH_CHAL_PATH_1 | SF_SEND_PATH_RESP_PATH_1;
+    path_test_generate(conn);
+    assert(path->cop_flags & COP_CHAL_PENDING);
+    assert(path->cop_flags & COP_RESP_PENDING);
+    assert(!ietf_full_conn_ci_is_tickable(&conn->ifc_conn));
+    path_test_receive(conn, 36, 2, 3);
+    assert(conn->ifc_send_flags & SF_SEND_PATH_CHAL_PATH_1);
+    assert(conn->ifc_send_flags & SF_SEND_PATH_RESP_PATH_1);
+    assert(!(path->cop_flags & (COP_CHAL_PENDING | COP_RESP_PENDING)));
+    assert(ietf_full_conn_ci_is_tickable(&conn->ifc_conn));
+    path_test_generate(conn);
+    credit = path->cop_probe_credit;
+    assert(credit < 108);
+    lsquic_send_ctl_cancel_path_verification(&conn->ifc_send_ctl,
+                                                            &path->cop_path);
+    assert(path->cop_probe_credit == credit);
+    generate_path_resp_frame(conn, 3000000, 1);
+    assert(path->cop_probe_credit < credit);  /* Replacement is charged */
+
+    path->cop_probe_credit = UINT_MAX - 2;
+    credit_path_probes(conn, 1, 1);
+    assert(path->cop_probe_credit == UINT_MAX);
+    credit_path_probes(conn, 1, UINT_MAX);
+    assert(path->cop_probe_credit == UINT_MAX);
+    path_test_cleanup(&test);
+
+    for (i = 2; i <= 4; i += 2)
+    {
+        path_test_init(&test, flags, 1200);
+        path_test_receive(conn, 36, 1, i);
+        assert(conn->ifc_flags & IFC_ERROR);
+        assert(path->cop_probe_credit == 0);
+        path_test_cleanup(&test);
+    }
+
+    /* A new SCID requires an unassigned destination CID to initialize. */
+    path_test_init(&test, flags, 1200);
+    conn->ifc_cces[0].cce_flags &= ~CCE_USED;
+    path_test_receive(conn, 400, 1, 0);
+    assert(!(path->cop_flags & COP_INITIALIZED));
+    assert(path->cop_probe_credit == 0);
+    assert(!(conn->ifc_send_flags & SF_SEND_PATH_RESP_PATH_1));
+    path_test_cleanup(&test);
+
+    /* A capacity below 1200 is padded fully but does not validate the MTU. */
+    path_test_init(&test, flags, 1100);
+    path_test_receive(conn, 400, 1, 3);
+    generate_path_chal_frame(conn, 2000000, 1);
+    packet = TAILQ_FIRST(&conn->ifc_send_ctl.sc_scheduled_packets);
+    assert(packet && (packet->po_frame_types & QUIC_FTBIT_PADDING));
+    assert(lsquic_packet_out_total_sz(&conn->ifc_conn, packet) == 1100);
+    assert(path->cop_probe_credit
+            + lsquic_packet_out_total_sz(&conn->ifc_conn, packet) == 1200);
+    path_test_cleanup(&test);
+}
+
+
+static size_t
+path_test_large_header (const struct lsquic_conn *conn,
+                                        const struct lsquic_packet_out *packet)
+{
+    return select_pf_by_ver(conn->cn_version)->pf_packout_size(conn, packet)
+                                                                        + 200;
+}
+
+
+static int
+path_test_large_frame (unsigned char *UNUSED_buf, size_t UNUSED_len,
+                                                    uint64_t UNUSED_challenge)
+{
+    return 200;
+}
+
+
+void
+lsquic_ietf_full_conn_test_probe_review (unsigned flags, unsigned version)
+{
+    struct path_probe_test test;
+    struct ietf_full_conn *const conn = &test.ppt_conn;
+    struct conn_path *const path = &conn->ifc_paths[1];
+    struct parse_funcs pf;
+    struct dcid_elem dcids[2];
+    struct conn_cid_elem saved_cce;
+    struct sockaddr_in peer;
+    struct lsquic_packet_out *packet;
+    lsquic_time_t deadline;
+    unsigned char response[9];
+    unsigned i, mode;
+
+    /* Small configured capacities must terminate MTU validation. */
+    path_test_init(&test, flags, 1100);
+    conn->ifc_conn.cn_version = version;
+    conn->ifc_conn.cn_pf = select_pf_by_ver(version);
+    path->cop_flags = COP_INITIALIZED | COP_VALIDATED | COP_CHAL_FULL_SIZE;
+    generate_path_chal_frame(conn, 2000000, 1);
+    assert(path->cop_n_chals == 1);
+    assert(9 == conn->ifc_conn.cn_pf->pf_gen_path_resp_frame(response, 9,
+                                                    path->cop_path_chals[0]));
+    /* Avoid switching a synthetic client fixture to the candidate. */
+    conn->ifc_cur_path_id = 1;
+    for (i = 0; i < 20; ++i)
+    {
+        assert(9 == process_path_response_frame(conn, NULL, response, 9));
+        assert(!(conn->ifc_send_flags & SF_SEND_PATH_CHAL_PATH_1));
+        assert(!lsquic_alarmset_is_set(&conn->ifc_alset, AL_PATH_CHAL_1));
+        assert(!(path->cop_flags & COP_VALIDATED_MTU));
+    }
+    path_test_cleanup(&test);
+    if (!(flags & LSENG_SERVER))
+        return;
+
+    for (mode = 0; mode < 3; ++mode)
+    {
+        path_test_init(&test, flags, 1200);
+        pf = *select_pf_by_ver(version);
+        conn->ifc_conn.cn_pf = &pf;
+        conn->ifc_conn.cn_version = version;
+        path_test_receive(conn, 36, 1, 0);
+        if (mode == 0)
+            pf.pf_packout_size = path_test_large_header;
+        else if (mode == 1)
+            pf.pf_gen_path_chal_frame = path_test_large_frame;
+        else
+            pf.pf_gen_path_resp_frame = path_test_large_frame;
+        if (mode < 2)
+            generate_path_chal_frame(conn, 2000000, 1);
+        else
+            generate_path_resp_frame(conn, 2000000, 1);
+        assert(conn->ifc_flags & IFC_ERROR);
+        assert(path->cop_probe_credit == 0);
+        assert(conn->ifc_send_ctl.sc_n_scheduled == 0);
+        path_test_cleanup(&test);
+    }
+
+    /* A fully funded first probe validates the path packet size. */
+    path_test_init(&test, flags, 1370);
+    conn->ifc_conn.cn_version = version;
+    conn->ifc_conn.cn_pf = select_pf_by_ver(version);
+    path_test_receive(conn, 1200, 1, 0);
+    path_test_generate(conn);
+    packet = TAILQ_FIRST(&conn->ifc_send_ctl.sc_scheduled_packets);
+    assert(packet);
+    assert(lsquic_packet_out_total_sz(&conn->ifc_conn, packet) == 1370);
+    assert(9 == conn->ifc_conn.cn_pf->pf_gen_path_resp_frame(response, 9,
+                                                    path->cop_path_chals[0]));
+    assert(9 == process_path_response_frame(conn, NULL, response, 9));
+    assert(path->cop_flags & COP_VALIDATED_MTU);
+    assert(!lsquic_alarmset_is_set(&conn->ifc_alset, AL_PATH_CHAL_1));
+    assert(!(conn->ifc_send_flags & SF_SEND_PATH_CHAL_PATH_1));
+    path_test_cleanup(&test);
+
+    path_test_init(&test, flags, 1200);
+    path_test_receive(conn, 37, 1, 5);
+    assert(conn->ifc_flags & IFC_ERROR);
+    assert(path->cop_probe_credit == 0);
+    assert(!(path->cop_flags & (COP_INITIALIZED | COP_RESP_PENDING)));
+    assert(!(conn->ifc_send_flags & SF_SEND_PATH_RESP_PATH_1));
+    path_test_cleanup(&test);
+
+    /* Expire a queued failed send, a credit-parked path, and an unsent path.
+     * Their CIDs are respectively exclusive, shared, and already retired.
+     */
+    path_test_init(&test, flags, 1200);
+    conn->ifc_conn.cn_version = version;
+    conn->ifc_conn.cn_pf = select_pf_by_ver(version);
+    path_test_receive(conn, 400, 1, 0);
+    saved_cce = conn->ifc_cces[0];
+    deadline = conn->ifc_alset.as_expiry[AL_PATH_CHAL_1];
+    assert(deadline == 1000001 + path_validation_timeout(conn));
+    path_test_receive(conn, 36, 2, 3);
+    assert(deadline == conn->ifc_alset.as_expiry[AL_PATH_CHAL_1]);
+    path_test_generate(conn);
+    assert(9 == conn->ifc_conn.cn_pf->pf_gen_path_resp_frame(response, 9,
+                                                    path->cop_path_chals[0]));
+    packet = ietf_full_conn_ci_next_packet_to_send(&conn->ifc_conn, NULL);
+    assert(packet);
+    ietf_full_conn_ci_packet_not_sent(&conn->ifc_conn, packet);
+    memset(dcids, 0, sizeof(dcids));
+    TAILQ_INIT(&conn->ifc_to_retire);
+    dcids[0].de_cid = path->cop_path.np_dcid;
+    dcids[0].de_cid.idbuf[0] = 1;
+    dcids[0].de_flags = DE_ASSIGNED;
+    dcids[1].de_cid = conn->ifc_paths[0].cop_path.np_dcid;
+    dcids[1].de_flags = DE_ASSIGNED;
+    conn->ifc_dces[0] = &dcids[0];
+    conn->ifc_dces[1] = &dcids[1];
+    path->cop_path.np_dcid = dcids[0].de_cid;
+    conn->ifc_used_paths = (1 << N_PATHS) - 1;
+    for (i = 1; i < N_PATHS; ++i)
+    {
+        conn->ifc_paths[i].cop_flags |= COP_INITIALIZED;
+        conn->ifc_paths[i].cop_path.np_path_id = i;
+        NP_LOCAL_SA(&conn->ifc_paths[i].cop_path)->sa_family = AF_INET;
+        NP_PEER_SA(&conn->ifc_paths[i].cop_path)->sa_family = AF_INET;
+        ((struct sockaddr_in *) NP_PEER_SA(&conn->ifc_paths[i].cop_path))
+                                                    ->sin_port = htons(i);
+        lsquic_alarmset_init_alarm(&conn->ifc_alset, AL_PATH_CHAL + i,
+                                            path_chal_alarm_expired, conn);
+        lsquic_alarmset_set(&conn->ifc_alset, AL_PATH_CHAL + i, deadline);
+    }
+    conn->ifc_paths[2].cop_path.np_dcid = dcids[1].de_cid;
+    conn->ifc_paths[2].cop_flags |= COP_CHAL_PENDING | COP_RESP_PENDING;
+    conn->ifc_paths[3].cop_path.np_dcid.len = 8;
+    conn->ifc_paths[3].cop_path.np_dcid.idbuf[0] = 3;
+    memset(&peer, 0, sizeof(peer));
+    peer.sin_family = AF_INET;
+    peer.sin_port = htons(9999);
+    assert(N_PATHS == ietf_full_conn_ci_record_addrs(&conn->ifc_conn, NULL,
+                NP_LOCAL_SA(&conn->ifc_paths[0].cop_path),
+                (struct sockaddr *) &peer
+                ));
+    lsquic_alarmset_ring_expired(&conn->ifc_alset, deadline + 1);
+    assert(conn->ifc_used_paths == 1);
+    assert(conn->ifc_send_ctl.sc_n_scheduled == 0);
+    assert(conn->ifc_dces[0] == NULL && conn->ifc_dces[1] == &dcids[1]);
+    assert(conn->ifc_n_to_retire == 1);
+    assert(0 == memcmp(&saved_cce, &conn->ifc_cces[0], sizeof(saved_cce)));
+    for (i = 1; i < N_PATHS; ++i)
+    {
+        assert(conn->ifc_paths[i].cop_probe_credit == 0);
+        assert(conn->ifc_paths[i].cop_flags == 0);
+        assert(!(conn->ifc_send_flags
+                        & ((SF_SEND_PATH_CHAL | SF_SEND_PATH_RESP) << i)));
+    }
+    assert(1 == ietf_full_conn_ci_record_addrs(&conn->ifc_conn, NULL,
+                NP_LOCAL_SA(&conn->ifc_paths[0].cop_path),
+                (struct sockaddr *) &peer
+                ));
+    path_test_receive(conn, 36, 6000000, 0);
+    assert(path->cop_flags & COP_INITIALIZED);
+    assert(path->cop_probe_credit == 108);
+    assert(conn->ifc_alset.as_expiry[AL_PATH_CHAL_1] > deadline);
+    assert(9 == process_path_response_frame(conn, NULL, response, 9));
+    assert(!(conn->ifc_flags & IFC_ERROR));
+    assert(!(path->cop_flags & COP_VALIDATED));
+    path_test_cleanup(&test);
+}
+
+
+/* A full table must not let a new tuple overwrite a validated path. */
+void
+lsquic_ietf_full_conn_test_path_exhaustion (unsigned flags, int ipv6)
+{
+    struct ietf_full_conn conn;
+    struct conn_path saved_paths[N_PATHS];
+    struct sockaddr_storage local, peer;
+    struct sockaddr_in *sin;
+    struct sockaddr_in6 *sin6;
+    unsigned i, current, used_paths;
+    unsigned char path_id;
+
+    memset(&conn, 0, sizeof(conn));
+    conn.ifc_flags = flags;
+    memset(&local, 0, sizeof(local));
+    memset(&peer, 0, sizeof(peer));
+    if (ipv6)
+    {
+        sin6 = (struct sockaddr_in6 *) &local;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(443);
+        sin6->sin6_addr.s6_addr[15] = 1;
+    }
+    else
+    {
+        sin = (struct sockaddr_in *) &local;
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(443);
+        sin->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    peer = local;
+    for (i = 0; i < N_PATHS; ++i)
+    {
+        if (ipv6)
+            ((struct sockaddr_in6 *) &peer)->sin6_port = htons(1234 + i);
+        else
+            ((struct sockaddr_in *) &peer)->sin_port = htons(1234 + i);
+        conn.ifc_paths[i].cop_path.np_path_id = i;
+        conn.ifc_paths[i].cop_flags = COP_VALIDATED | COP_INITIALIZED;
+        conn.ifc_paths[i].cop_n_chals = 1;
+        conn.ifc_paths[i].cop_path_chals[0] = 100 + i;
+        conn.ifc_paths[i].cop_path.np_pack_size = 1200 + i;
+        record_to_path(&conn, &conn.ifc_paths[i], &conn.ifc_paths[i],
+                                            (const struct sockaddr *) &local,
+                                            (const struct sockaddr *) &peer);
+        conn.ifc_used_paths |= 1 << i;
+    }
+    used_paths = conn.ifc_used_paths;
+    memcpy(saved_paths, conn.ifc_paths, sizeof(saved_paths));
+    if (ipv6)
+        ((struct sockaddr_in6 *) &peer)->sin6_port = htons(9999);
+    else
+        ((struct sockaddr_in *) &peer)->sin_port = htons(9999);
+
+    for (current = 0; current < N_PATHS; ++current)
+    {
+        conn.ifc_cur_path_id = current;
+        path_id = ietf_full_conn_ci_record_addrs(&conn.ifc_conn, &peer,
+                                            (const struct sockaddr *) &local,
+                                            (const struct sockaddr *) &peer);
+        assert(path_id == N_PATHS);
+        assert(conn.ifc_cur_path_id == current);
+        assert(conn.ifc_used_paths == used_paths);
+        assert(0 == memcmp(saved_paths, conn.ifc_paths, sizeof(saved_paths)));
+    }
+
+    /* Existing tuples still match and refresh only their peer context. */
+    for (i = 0; i < N_PATHS; ++i)
+    {
+        path_id = ietf_full_conn_ci_record_addrs(&conn.ifc_conn, &peer,
+                                        NP_LOCAL_SA(&saved_paths[i].cop_path),
+                                        NP_PEER_SA(&saved_paths[i].cop_path));
+        assert(path_id == i);
+        saved_paths[i].cop_path.np_peer_ctx = &peer;
+        assert(conn.ifc_used_paths == used_paths);
+        assert(0 == memcmp(saved_paths, conn.ifc_paths, sizeof(saved_paths)));
+    }
+
+    /* Initialized candidates are protected even before validation.  The
+     * current slot is also protected if it is still provisional.
+     */
+    conn.ifc_cur_path_id = 0;
+    for (i = 0; i < N_PATHS; ++i)
+        conn.ifc_paths[i].cop_flags = COP_INITIALIZED;
+    conn.ifc_paths[0].cop_flags = 0;
+    memcpy(saved_paths, conn.ifc_paths, sizeof(saved_paths));
+    path_id = ietf_full_conn_ci_record_addrs(&conn.ifc_conn, &peer,
+                                            (const struct sockaddr *) &local,
+                                            (const struct sockaddr *) &peer);
+    assert(path_id == N_PATHS);
+    assert(0 == memcmp(saved_paths, conn.ifc_paths, sizeof(saved_paths)));
+
+    /* A provisional candidate may be reused, but none of its credit,
+     * pending work, challenges, or validation state may follow its address.
+     */
+    conn.ifc_paths[1].cop_flags = COP_CHAL_PENDING | COP_RESP_PENDING
+                                                | COP_GOT_NONPROB;
+    conn.ifc_paths[1].cop_probe_credit = 1234;
+    conn.ifc_paths[1].cop_inc_chal = 9876;
+    conn.ifc_send_flags = SF_SEND_PATH_CHAL_PATH_1 | SF_SEND_PATH_RESP_PATH_1;
+    lsquic_alarmset_init(&conn.ifc_alset, &conn.ifc_conn);
+    lsquic_alarmset_init_alarm(&conn.ifc_alset, AL_PATH_CHAL_1,
+                                            path_chal_alarm_expired, &conn);
+    lsquic_alarmset_set(&conn.ifc_alset, AL_PATH_CHAL_1, 1000);
+    path_id = ietf_full_conn_ci_record_addrs(&conn.ifc_conn, &peer,
+                                            (const struct sockaddr *) &local,
+                                            (const struct sockaddr *) &peer);
+    assert(path_id == 1);
+    assert(conn.ifc_used_paths == (used_paths & ~(1 << 1)));
+    assert(conn.ifc_pending_paths == (1 << 1));
+    assert(conn.ifc_send_flags == 0);
+    assert(!lsquic_alarmset_is_set(&conn.ifc_alset, AL_PATH_CHAL_1));
+    assert(conn.ifc_paths[1].cop_flags == 0);
+    assert(conn.ifc_paths[1].cop_probe_credit == 0);
+    assert(conn.ifc_paths[1].cop_n_chals == 0);
+    assert(conn.ifc_paths[1].cop_path_chals[0] == 0);
+    assert(conn.ifc_paths[1].cop_inc_chal == 0);
+    assert(conn.ifc_paths[1].cop_path.np_pack_size == 0);
+    assert(conn.ifc_paths[1].cop_path.np_path_id == 1);
+    assert(conn.ifc_paths[1].cop_path.np_peer_ctx == &peer);
+    assert(path_matches(&conn.ifc_paths[1].cop_path,
+                                            (const struct sockaddr *) &local,
+                                            (const struct sockaddr *) &peer));
+    for (i = 0; i < N_PATHS; ++i)
+        if (i != 1)
+            assert(0 == memcmp(&saved_paths[i], &conn.ifc_paths[i],
+                                                    sizeof(saved_paths[i])));
+}
+
+
+void
+lsquic_ietf_full_conn_test_repath (unsigned flags, unsigned old_mtu,
+                                  unsigned new_mtu, int keep_properties)
+{
+    struct ietf_full_conn conn;
+    struct lsquic_engine_public enpub;
+    struct ver_neg ver_neg;
+    struct lsquic_bbr3 *bbr3;
+    struct sockaddr_in *peer;
+    unsigned i, mtu;
+
+    memset(&conn, 0, sizeof(conn));
+    memset(&enpub, 0, sizeof(enpub));
+    memset(&ver_neg, 0, sizeof(ver_neg));
+    conn.ifc_conn.cn_cces = conn.ifc_cces;
+    conn.ifc_conn.cn_n_cces = sizeof(conn.ifc_cces) / sizeof(conn.ifc_cces[0]);
+    conn.ifc_conn.cn_cces_mask = 1;
+    conn.ifc_conn.cn_flags = LSCONN_IETF | LSCONN_HANDSHAKE_DONE;
+    if (flags & LSENG_SERVER)
+        conn.ifc_conn.cn_flags |= LSCONN_SERVER;
+    conn.ifc_flags = flags;
+    conn.ifc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
+    conn.ifc_enpub = &enpub;
+    lsquic_engine_init_settings(&enpub.enp_settings, flags);
+    enpub.enp_settings.es_cc_algo = LSQUIC_CC_BBR3;
+    enpub.enp_settings.es_optimistic_nat = keep_properties;
+    conn.ifc_settings = &enpub.enp_settings;
+    lsquic_mm_init(&enpub.enp_mm);
+    conn.ifc_pub.mm = &enpub.enp_mm;
+    conn.ifc_pub.enpub = &enpub;
+    conn.ifc_pub.lconn = &conn.ifc_conn;
+    conn.ifc_pub.path = CUR_NPATH(&conn);
+    conn.ifc_used_paths = 3;
+    for (i = 0; i < 2; ++i)
+    {
+        conn.ifc_paths[i].cop_path.np_path_id = i;
+        NP_LOCAL_SA(&conn.ifc_paths[i].cop_path)->sa_family = AF_INET;
+        peer = (struct sockaddr_in *) NP_PEER_SA(&conn.ifc_paths[i].cop_path);
+        peer->sin_family = AF_INET;
+        peer->sin_port = htons(1234 + i);
+    }
+    conn.ifc_paths[0].cop_path.np_pack_size = old_mtu;
+    conn.ifc_paths[1].cop_path.np_pack_size = new_mtu;
+    lsquic_alarmset_init(&conn.ifc_alset, &conn.ifc_conn);
+    lsquic_send_ctl_init(&conn.ifc_send_ctl, &conn.ifc_alset, &enpub,
+                                    &ver_neg, &conn.ifc_pub, SC_IETF);
+    bbr3 = &conn.ifc_send_ctl.sc_cc.bbr3;
+    lsquic_bbr3_set_loss_mode(bbr3, LSQUIC_BBR3_LOSS_HIGH);
+    bbr3->bbr3_lost = 1234;
+    bbr3->bbr3_cwnd = 23000;
+    bbr3->bbr3_pacing_rate = 1234567;
+    conn.ifc_pub.rtt_stats.srtt = 12000;
+
+    switch_path_to(&conn, 1);
+    mtu = keep_properties ? old_mtu : new_mtu;
+    assert(conn.ifc_cur_path_id == 1);
+    assert(conn.ifc_pub.path == &conn.ifc_paths[1].cop_path);
+    assert(bbr3->bbr3_smss == mtu);
+    assert(bbr3->bbr3_init_cwnd == 32 * mtu);
+    assert(bbr3->bbr3_min_cwnd == 4 * mtu);
+    assert(bbr3->bbr3_send_quantum == 2 * mtu);
+    assert(bbr3->bbr3_offload_budget == 2 * mtu);
+    assert(bbr3->bbr3_loss_mode == LSQUIC_BBR3_LOSS_HIGH);
+    assert(bbr3->bbr3_lost == 1234);
+    if (keep_properties)
+    {
+        assert(bbr3->bbr3_cwnd == 23000);
+        assert(bbr3->bbr3_pacing_rate == 1234567);
+        assert(conn.ifc_pub.rtt_stats.srtt == 12000);
+    }
+    else
+    {
+        assert(bbr3->bbr3_cwnd == 32 * mtu);
+        assert(bbr3->bbr3_pacing_rate
+                        == (uint64_t) (32 * mtu * 1000000.0 / 333000 * 2.77));
+        assert(conn.ifc_pub.rtt_stats.srtt == 0);
+    }
+    lsquic_send_ctl_cleanup(&conn.ifc_send_ctl);
+    lsquic_mm_cleanup(&enpub.enp_mm);
+}
+
+
+static struct transport_params *
+get_test_peer_transport_params (enc_session_t *session)
+{
+    return session;
+}
+
+
+void
+lsquic_ietf_full_conn_test_declined_preferred_address (void)
+{
+    static const struct enc_session_funcs_iquic esf = {
+        .esfi_get_peer_transport_params = get_test_peer_transport_params,
+    };
+    struct ietf_full_conn conn = { 0 };
+    struct lsquic_engine_public enpub = { 0 };
+    struct transport_params params = { .tp_set = 1 << TPI_PREFERRED_ADDRESS };
+    struct dcid_elem *dce;
+
+    lsquic_engine_init_settings(&enpub.enp_settings, 0);
+    enpub.enp_settings.es_allow_migration = 0;
+    conn.ifc_settings = &enpub.enp_settings;
+    conn.ifc_enpub = &enpub;
+    conn.ifc_pub.mm = &enpub.enp_mm;
+    assert(0 == lsquic_mm_init(&enpub.enp_mm));
+    enpub.enp_srst_hash = lsquic_hash_create();
+    assert(enpub.enp_srst_hash);
+    TAILQ_INIT(&conn.ifc_to_retire);
+    params.tp_preferred_address.cid.len = 8;
+    conn.ifc_conn.cn_esf.i = &esf;
+    conn.ifc_conn.cn_enc_session = &params;
+    maybe_start_migration(&conn);
+    dce = find_unassigned_dcid(&conn);
+    assert(dce && dce->de_seqno == 1);
+    assert(LSQUIC_CIDS_EQ(&dce->de_cid, &params.tp_preferred_address.cid));
+    assert(!(dce->de_hash_el.qhe_flags & QHE_HASHED));
+    assert(TAILQ_EMPTY(&conn.ifc_to_retire));
+    lsquic_malo_put(dce);
+    lsquic_hash_destroy(enpub.enp_srst_hash);
+    lsquic_mm_cleanup(&enpub.enp_mm);
+}
+
+
+void
+lsquic_ietf_full_conn_test_preferred_address_probe (unsigned flags, int ipv6)
+{
+    struct ietf_full_conn conn;
+    struct lsquic_engine_public enpub;
+    struct ver_neg ver_neg = { 0 };
+    struct dcid_elem dce = { .de_cid = { .len = 8 } };
+    struct sockaddr_storage preferred = { 0 };
+    struct conn_path *const copath = &conn.ifc_paths[1];
+    const struct lsquic_packet_out *packet_out;
+
+    memset(&conn, 0, sizeof(conn));
+    memset(&enpub, 0, sizeof(enpub));
+    conn.ifc_conn.cn_cces = conn.ifc_cces;
+    conn.ifc_conn.cn_n_cces = sizeof(conn.ifc_cces) / sizeof(conn.ifc_cces[0]);
+    conn.ifc_conn.cn_cces_mask = 1;
+    conn.ifc_conn.cn_flags = LSCONN_IETF | LSCONN_HANDSHAKE_DONE;
+    conn.ifc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
+    conn.ifc_conn.cn_esf_c = &lsquic_enc_session_common_ietf_v1;
+    conn.ifc_flags = flags;
+    conn.ifc_enpub = &enpub;
+    lsquic_engine_init_settings(&enpub.enp_settings, flags);
+    conn.ifc_settings = &enpub.enp_settings;
+    conn.ifc_max_udp_payload = IQUIC_MIN_INIT_PACKET_SZ;
+    conn.ifc_used_paths = 1 << 0;
+    preferred.ss_family = ipv6 ? AF_INET6 : AF_INET;
+    NP_LOCAL_SA(CUR_NPATH(&conn))->sa_family = preferred.ss_family;
+    CUR_NPATH(&conn)->np_pack_size = calc_base_packet_size(&conn, ipv6);
+    copath->cop_path.np_path_id = 1;
+    lsquic_mm_init(&enpub.enp_mm);
+    conn.ifc_pub.mm = &enpub.enp_mm;
+    conn.ifc_pub.enpub = &enpub;
+    conn.ifc_pub.lconn = &conn.ifc_conn;
+    conn.ifc_pub.path = CUR_NPATH(&conn);
+    conn.ifc_pub.packet_out_malo =
+                        lsquic_malo_create(sizeof(struct lsquic_packet_out));
+    assert(conn.ifc_pub.packet_out_malo);
+    lsquic_alarmset_init(&conn.ifc_alset, &conn.ifc_conn);
+    lsquic_send_ctl_init(&conn.ifc_send_ctl, &conn.ifc_alset, &enpub,
+                                    &ver_neg, &conn.ifc_pub, SC_IETF);
+    conn.ifc_send_ctl.sc_flags &= ~SC_PACE;
+    lsquic_send_ctl_path_validated(&conn.ifc_send_ctl);
+
+    migra_begin(&conn, copath, &dce, (struct sockaddr *) &preferred, NULL);
+    assert(conn.ifc_send_flags & SF_SEND_PATH_CHAL_PATH_1);
+    generate_path_chal_1(&conn, 1000000);
+    packet_out = TAILQ_FIRST(&conn.ifc_send_ctl.sc_scheduled_packets);
+    assert(packet_out);
+    assert(packet_out->po_path == &copath->cop_path);
+    assert(packet_out->po_frame_types == (QUIC_FTBIT_PATH_CHALLENGE
+                                                        | QUIC_FTBIT_PADDING));
+    assert(lsquic_packet_out_total_sz(&conn.ifc_conn, packet_out)
+                                                    == IQUIC_MIN_INIT_PACKET_SZ);
+    assert(!(copath->cop_flags & COP_VALIDATED));
+
+    lsquic_send_ctl_cleanup(&conn.ifc_send_ctl);
+    lsquic_malo_destroy(conn.ifc_pub.packet_out_malo);
+    lsquic_mm_cleanup(&enpub.enp_mm);
+}
+
+
+/* Exercise ACK generation through the full connection, including its choice
+ * of ECN counters and immediate ACK policy, without a TLS handshake.  Packets
+ * numbered from 1 arrive in `pns' with the given ECN codepoints.  The other
+ * packet number spaces have counts of their own.
+ */
+void
+lsquic_ietf_full_conn_test_ecn (unsigned flags, enum packnum_space pns,
+        int outgoing_ecn, const enum ecn *incoming, unsigned n_incoming,
+        int *wrong_counts, struct ack_info *acki, int *ack_queued)
+{
+    struct ietf_full_conn conn;
+    struct lsquic_engine_public enpub;
+    struct lsquic_packet_out *packet_out;
+    unsigned i;
+    enum packnum_space other_pns;
+
+    assert(n_incoming > 0);
+    memset(&conn, 0, sizeof(conn));
+    memset(&enpub, 0, sizeof(enpub));
+    conn.ifc_conn.cn_cces = conn.ifc_cces;
+    conn.ifc_conn.cn_n_cces = sizeof(conn.ifc_cces) / sizeof(conn.ifc_cces[0]);
+    conn.ifc_conn.cn_cces_mask = 1;
+    conn.ifc_conn.cn_flags |= LSCONN_HANDSHAKE_DONE;
+    conn.ifc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
+    conn.ifc_flags = flags;
+    conn.ifc_enpub = &enpub;
+    lsquic_mm_init(&enpub.enp_mm);
+    conn.ifc_pub.mm = &enpub.enp_mm;
+    conn.ifc_send_ctl.sc_ecn = outgoing_ecn ? ECN_ECT0 : ECN_NOT_ECT;
+    conn.ifc_ping_unretx_thresh = 10;
+    conn.ifc_max_retx_since_last_ack = 2;
+    conn.ifc_max_ack_delay = ACK_TIMEOUT;
+    for (other_pns = PNS_INIT; other_pns < N_PNS; ++other_pns)
+        if (other_pns != pns)
+        {
+            conn.ifc_ecn_counts_in[other_pns][ECN_ECT0] = 10 + other_pns;
+            conn.ifc_ecn_counts_in[other_pns][ECN_ECT1] = 20 + other_pns;
+            conn.ifc_ecn_counts_in[other_pns][ECN_CE] = 30 + other_pns;
+        }
+    lsquic_rechist_init(&conn.ifc_rechist[pns], 0, 0);
+    for (i = 0; i < n_incoming; ++i)
+    {
+        assert(REC_ST_OK == lsquic_rechist_received(&conn.ifc_rechist[pns],
+                                                            i + 1, 1000000));
+        ++conn.ifc_ecn_counts_in[pns][ incoming[i] ];
+    }
+    if (*wrong_counts)
+    {
+        conn.ifc_mflags |= MF_SEND_WRONG_COUNTS;
+        memset(conn.ifc_ecn_counts_in[PNS_APP], 0,
+                                    sizeof(conn.ifc_ecn_counts_in[PNS_APP]));
+    }
+    lsquic_alarmset_init(&conn.ifc_alset, &conn.ifc_conn);
+    lsquic_alarmset_init_alarm(&conn.ifc_alset, AL_ACK_APP,
+                                                    ack_alarm_expired, &conn);
+    if (pns == PNS_APP)
+    {
+        conn.ifc_n_slack_akbl[PNS_APP] = 1;
+        try_queueing_ack_app(&conn, WM_NONE, incoming[n_incoming - 1],
+                                                                    1000000);
+    }
+    *ack_queued = !!(conn.ifc_flags & IFC_ACK_QUED_APP);
+    packet_out = lsquic_mm_get_packet_out(&enpub.enp_mm, NULL, 128);
+    assert(packet_out);
+    assert(0 == generate_ack_frame_for_pns(&conn, packet_out, pns, 1001000));
+    memset(acki, 0, sizeof(*acki));
+    assert(packet_out->po_data_sz == conn.ifc_conn.cn_pf->pf_parse_ack_frame(
+                    packet_out->po_data, packet_out->po_data_sz, acki, 0));
+    *wrong_counts = !!(conn.ifc_mflags & MF_SEND_WRONG_COUNTS);
+    lsquic_mm_put_packet_out(&enpub.enp_mm, packet_out);
+    lsquic_rechist_cleanup(&conn.ifc_rechist[pns]);
+    lsquic_mm_cleanup(&enpub.enp_mm);
 }
 
 

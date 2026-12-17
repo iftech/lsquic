@@ -80,10 +80,10 @@ struct lsquic_engine_public {
     /* gQUIC server configuration: */
     struct lsquic_server_config    *enp_server_config;
     /* Serialized subset of server engine transport parameters that is used
-     * as SSL QUIC context.  0 is for version <= LSQVER_ID27, 1 is for others.
+     * as SSL QUIC context.
      */
-    unsigned char                   enp_quic_ctx_buf[2][200];
-    unsigned                        enp_quic_ctx_sz[2];
+    unsigned char                   enp_quic_ctx_buf[200];
+    unsigned                        enp_quic_ctx_sz;
 #if LSQUIC_CONN_STATS
     struct batch_size_stats {
         unsigned    min, max,   /* Minimum and maximum batch sizes */
@@ -100,7 +100,8 @@ void
 lsquic_engine_add_conn_to_tickable (struct lsquic_engine_public *,
                                                         lsquic_conn_t *);
 
-/* Put connection onto Advisory Tick Time  Queue if it is not already on it.
+/* Put connection onto Advisory Tick Time Queue if it is not already on it.
+ * If the connection is being destroyed, this is a no-op.
  */
 void
 lsquic_engine_add_conn_to_attq (struct lsquic_engine_public *enpub,

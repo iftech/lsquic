@@ -109,7 +109,7 @@ imico_get_packet_out (struct ietf_mini_conn *conn,
 
     if (need)
         TAILQ_FOREACH(packet_out, &conn->imc_packets_out, po_next)
-            if (!(packet_out->po_flags & PO_SENT)
+            if (!(packet_out->po_flags & (PO_SENT|PO_ENCRYPTED))
                     && packet_out->po_header_type == header_type
                     && lsquic_packet_out_avail(packet_out) >= need)
                 return packet_out;
@@ -122,7 +122,7 @@ imico_get_packet_out (struct ietf_mini_conn *conn,
 
     packet_out = lsquic_packet_out_new(&conn->imc_enpub->enp_mm, NULL, 1,
             &conn->imc_conn, IQUIC_PACKNO_LEN_1, NULL, NULL, &conn->imc_path,
-            header_type);
+            header_type, 0);
     if (!packet_out)
     {
         LSQ_WARN("could not allocate packet: %s", strerror(errno));
@@ -172,13 +172,24 @@ read_from_msg_ctx (void *ctx, void *buf, size_t len, int *fin)
 static inline int
 imico_chlo_has_been_consumed (const struct ietf_mini_conn *conn)
 {
-    return conn->imc_streams[ENC_LEV_INIT].mcs_read_off > 3
-        && conn->imc_streams[ENC_LEV_INIT].mcs_read_off >= conn->imc_ch_len;
+    const unsigned tls_header_sz = 4;
+    return conn->imc_streams[ENC_LEV_INIT].mcs_read_off >= tls_header_sz
+        && conn->imc_streams[ENC_LEV_INIT].mcs_read_off >=
+                                        tls_header_sz + conn->imc_ch_len;
 }
 
 
 static int
-imico_process_version_negociation (struct ietf_mini_conn *conn,
+imico_chlo_in_progress (const struct ietf_mini_conn *conn)
+{
+    return !imico_chlo_has_been_consumed(conn)
+        && (conn->imc_streams[ENC_LEV_INIT].mcs_read_off > 0
+                                || !TAILQ_EMPTY(&conn->imc_crypto_frames));
+}
+
+
+static int
+imico_process_version_negotiation (struct ietf_mini_conn *conn,
                                    const struct transport_params *params)
 {
     unsigned common_versions;
@@ -210,7 +221,7 @@ imico_process_version_negociation (struct ietf_mini_conn *conn,
     ver = highest_bit_set(common_versions);
     if (conn->imc_conn.cn_version != (enum lsquic_version)ver)
     {
-        LSQ_DEBUG("version negociation: switch version from %s to %s",
+        LSQ_DEBUG("version negotiation: switch version from %s to %s",
                   lsquic_ver2str[conn->imc_conn.cn_version],
                   lsquic_ver2str[ver]);
         conn->imc_conn.cn_version = ver;
@@ -249,7 +260,7 @@ imico_maybe_process_params (struct ietf_mini_conn *conn)
                                                 conn->imc_path.np_pack_size);
             if (params->tp_set & (1 << TPI_VERSION_INFORMATION))
             {
-                if (imico_process_version_negociation(conn, params) == -1)
+                if (imico_process_version_negotiation(conn, params) == -1)
                 {
                     conn->imc_flags |= IMC_VER_NEG_FAILED;
                     return -1;
@@ -365,18 +376,32 @@ imico_stream_flush (void *stream)
 }
 
 
+static void
+imico_drop_stashed_frame (struct ietf_mini_conn *conn,
+                                                struct stream_frame *frame)
+{
+    TAILQ_REMOVE(&conn->imc_crypto_frames, frame, next_frame);
+    --conn->imc_n_crypto_frames;
+    conn->imc_crypto_frames_sz -= DF_SIZE(frame);
+    lsquic_packet_in_put(&conn->imc_enpub->enp_mm, frame->packet_in);
+    lsquic_malo_put(frame);
+}
+
+
 static struct stream_frame *
 imico_find_stream_frame (const struct ietf_mini_conn *conn,
                                 enum enc_level enc_level, unsigned read_off)
 {
     struct stream_frame *frame;
 
-    if (conn->imc_last_in.frame && enc_level == conn->imc_last_in.enc_level
-            && read_off == DF_ROFF(conn->imc_last_in.frame))
-        return conn->imc_last_in.frame;
+    frame = conn->imc_last_in.frame;
+    if (frame && enc_level == conn->imc_last_in.enc_level
+            && DF_ROFF(frame) <= read_off && read_off < DF_END(frame))
+        return frame;
 
     TAILQ_FOREACH(frame, &conn->imc_crypto_frames, next_frame)
-        if (enc_level == frame->stream_id && read_off == DF_ROFF(frame))
+        if (enc_level == frame->stream_id && DF_ROFF(frame) <= read_off
+                                                && read_off < DF_END(frame))
             return frame;
 
     return NULL;
@@ -434,7 +459,7 @@ imico_stream_readf (void *stream,
 {
     struct mini_crypto_stream *const cryst = stream;
     struct ietf_mini_conn *const conn = cryst_get_conn(cryst);
-    struct stream_frame *frame;
+    struct stream_frame *frame, *next;
     const unsigned char *buf;
     size_t nread, total_read;
     unsigned avail;
@@ -443,6 +468,7 @@ imico_stream_readf (void *stream,
     while ((frame = imico_find_stream_frame(conn, cryst->mcs_enc_level,
                                                         cryst->mcs_read_off)))
     {
+        frame->data_frame.df_read_off = cryst->mcs_read_off - DF_OFF(frame);
         avail = DF_SIZE(frame) - frame->data_frame.df_read_off;
         buf = frame->data_frame.df_data + frame->data_frame.df_read_off;
         nread = readf(ctx, buf, avail, DF_FIN(frame));
@@ -458,21 +484,24 @@ imico_stream_readf (void *stream,
             if (frame == conn->imc_last_in.frame)
                 conn->imc_last_in.frame = NULL;
             else
-            {
-                TAILQ_REMOVE(&conn->imc_crypto_frames, frame, next_frame);
-                --conn->imc_n_crypto_frames;
-                conn->imc_crypto_frames_sz -= DF_SIZE(frame);
-                lsquic_packet_in_put(&conn->imc_enpub->enp_mm,
-                                                            frame->packet_in);
-                lsquic_malo_put(frame);
-            }
+                imico_drop_stashed_frame(conn, frame);
         }
         if (nread < avail)
             break;
     }
 
     if (total_read > 0)
+    {
+        /* Even a short read can consume all bytes of another stashed frame. */
+        for (frame = TAILQ_FIRST(&conn->imc_crypto_frames); frame; frame = next)
+        {
+            next = TAILQ_NEXT(frame, next_frame);
+            if (frame->stream_id == cryst->mcs_enc_level
+                                    && DF_END(frame) <= cryst->mcs_read_off)
+                imico_drop_stashed_frame(conn, frame);
+        }
         return total_read;
+    }
     else
     {
         /* CRYPTO streams never end, so zero bytes read always means
@@ -518,7 +547,10 @@ imico_stream_enc_level (void *stream)
 }
 
 
-static const struct crypto_stream_if crypto_stream_if =
+#ifdef NDEBUG
+static
+#endif
+const struct crypto_stream_if lsquic_mini_crypto_stream_if =
 {
     .csi_write      = imico_stream_write,
     .csi_flush      = imico_stream_flush,
@@ -634,16 +666,12 @@ lsquic_mini_conn_ietf_new (struct lsquic_engine_public *enpub,
     }
 
     esfi = &lsquic_enc_session_iquic_ietf_v1;
-    if (version > LSQVER_ID27)
-        enc_sess = esfi->esfi_create_server(enpub, &conn->imc_conn,
-                    &packet_in->pi_dcid, conn->imc_stream_ps, &crypto_stream_if,
+    enc_sess = esfi->esfi_create_server(enpub, &conn->imc_conn,
+                    &packet_in->pi_dcid, conn->imc_stream_ps,
+                    &lsquic_mini_crypto_stream_if,
                     odcid ? odcid : &conn->imc_cces[0].cce_cid,
                     &conn->imc_path.np_dcid,
                     odcid ? &conn->imc_cces[0].cce_cid : NULL);
-    else
-        enc_sess = esfi->esfi_create_server(enpub, &conn->imc_conn,
-                    &packet_in->pi_dcid, conn->imc_stream_ps, &crypto_stream_if,
-                    odcid, &conn->imc_path.np_dcid, NULL);
     if (!enc_sess)
     {
         lsquic_malo_put(conn);
@@ -725,11 +753,7 @@ ietf_mini_conn_ci_destroy (struct lsquic_conn *lconn)
         lsquic_packet_in_put(&conn->imc_enpub->enp_mm, packet_in);
     }
     while ((frame = TAILQ_FIRST(&conn->imc_crypto_frames)))
-    {
-        TAILQ_REMOVE(&conn->imc_crypto_frames, frame, next_frame);
-        lsquic_packet_in_put(&conn->imc_enpub->enp_mm, frame->packet_in);
-        lsquic_malo_put(frame);
-    }
+        imico_drop_stashed_frame(conn, frame);
     if (lconn->cn_enc_session)
         lconn->cn_esf.i->esfi_destroy(lconn->cn_enc_session);
     LSQ_DEBUG("ietf_mini_conn_ci_destroyed");
@@ -832,7 +856,10 @@ imico_build_ack_frame (struct ietf_mini_conn *conn, enum packnum_space pns,
     uint64_t ecn_counts_buf[4];
     const uint64_t *ecn_counts;
     int not_used_has_missing, len;
-    if (conn->imc_incoming_ecn)
+    /* [RFC 9000], Section 13.4.1: retain received ECN counts in later ACKs. */
+    if (conn->imc_ecn_counts_in[pns][ECN_ECT0]
+            || conn->imc_ecn_counts_in[pns][ECN_ECT1]
+            || conn->imc_ecn_counts_in[pns][ECN_CE])
     {
         ecn_counts_buf[0]   = conn->imc_ecn_counts_in[pns][0];
         ecn_counts_buf[1]   = conn->imc_ecn_counts_in[pns][1];
@@ -1835,8 +1862,6 @@ ietf_mini_conn_ci_packet_in (struct lsquic_conn *lconn,
         conn->imc_flags |= IMC_QUEUED_ACK_INIT << pns;
     }
     ++conn->imc_ecn_counts_in[pns][ lsquic_packet_in_ecn(packet_in) ];
-    conn->imc_incoming_ecn <<= 1;
-    conn->imc_incoming_ecn |= lsquic_packet_in_ecn(packet_in) != ECN_NOT_ECT;
 
     if (0 != imico_parse_regular_packet(conn, packet_in))
     {
@@ -2211,7 +2236,7 @@ imico_generate_conn_close (struct ietf_mini_conn *conn)
     {
         is_app = 0;
         error_code = TEC_VERSION_NEGOTIATION_ERROR;
-        reason = "version negociation failed";
+        reason = "version negotiation failed";
         rlen = 26;
     }
     else if (conn->imc_flags & IMC_HSK_FAILED)
@@ -2257,7 +2282,7 @@ imico_generate_conn_close (struct ietf_mini_conn *conn)
  */
     LSQ_DEBUG("sending CONNECTION_CLOSE, is_app: %d, error code: %u, "
         "reason: %.*s", is_app, error_code, rlen, reason);
-    if (is_app && conn->imc_conn.cn_version > LSQVER_ID27)
+    if (is_app)
     {
         LSQ_DEBUG("convert to 0x1C, replace code and reason");
         is_app = 0;
@@ -2356,14 +2381,26 @@ ietf_mini_conn_ci_tick (struct lsquic_conn *lconn, lsquic_time_t now)
     }
 
     if (!(conn->imc_flags &
-                    (IMC_HAVE_TP|IMC_ADDR_VALIDATED|IMC_BAD_TRANS_PARAMS))
-                            && conn->imc_enpub->enp_settings.es_support_srej)
+                    (IMC_HAVE_TP|IMC_ADDR_VALIDATED|IMC_BAD_TRANS_PARAMS)))
     {
         if (conn->imc_flags & IMC_ERROR)
             goto close_on_error;
-        LSQ_DEBUG("Peer not validated and do not have transport parameters "
-            "on the first tick: retry");
-        return TICK_RETRY|TICK_CLOSE;
+        else if (imico_chlo_in_progress(conn))
+        {
+            /* Wait for the rest of the ClientHello instead of sending a Retry.
+             * Defer ACK generation too, so the first response uses the version
+             * selected after processing the client's transport parameters.
+             */
+            LSQ_DEBUG("Peer not validated and ClientHello not complete: "
+                "wait for the rest of it");
+            return 0;
+        }
+        else if (conn->imc_enpub->enp_settings.es_support_srej)
+        {
+            LSQ_DEBUG("Peer not validated and do not have transport parameters "
+                "on the first tick: retry");
+            return TICK_RETRY|TICK_CLOSE;
+        }
     }
 
     if (conn->imc_flags & (IMC_QUEUED_ACK_INIT|IMC_QUEUED_ACK_HSK))
@@ -2657,3 +2694,46 @@ static const struct conn_iface mini_conn_ietf_iface = {
     .ci_tick                 =  ietf_mini_conn_ci_tick,
     .ci_tls_alert            =  ietf_mini_conn_ci_tls_alert,
 };
+
+
+#ifndef NDEBUG
+/* Exercise ACK generation, including the choice of ECN counters, without
+ * a handshake.  Packets numbered from 0 arrive in `pns' with the given ECN
+ * codepoints.  The other packet number space has counts of its own.
+ */
+void
+lsquic_mini_conn_ietf_test_ecn (enum packnum_space pns,
+        const enum ecn *incoming, unsigned n_incoming, struct ack_info *acki)
+{
+    struct ietf_mini_conn conn;
+    unsigned char buf[0x80];
+    lsquic_packno_t ack2ed;
+    unsigned i;
+    enum packnum_space other_pns;
+    int len;
+
+    assert(pns < IMICO_N_PNS);
+    assert(n_incoming > 0 && n_incoming <= 64);
+    memset(&conn, 0, sizeof(conn));
+    conn.imc_conn.cn_cces = conn.imc_cces;
+    conn.imc_conn.cn_n_cces = sizeof(conn.imc_cces) / sizeof(conn.imc_cces[0]);
+    conn.imc_conn.cn_cces_mask = 1;
+    conn.imc_conn.cn_pf = select_pf_by_ver(LSQVER_I001);
+    for (other_pns = PNS_INIT; other_pns < IMICO_N_PNS; ++other_pns)
+        if (other_pns != pns)
+            conn.imc_ecn_counts_in[other_pns][ECN_ECT0] = 10 + other_pns;
+    for (i = 0; i < n_incoming; ++i)
+    {
+        imico_record_recvd_packno(&conn, pns, i);
+        ++conn.imc_ecn_counts_in[pns][ incoming[i] ];
+    }
+    conn.imc_largest_recvd[pns] = 1000000;
+    len = imico_build_ack_frame(&conn, pns, 1001000, buf, sizeof(buf),
+                                                                    &ack2ed);
+    assert(len > 0);
+    memset(acki, 0, sizeof(*acki));
+    assert(len == conn.imc_conn.cn_pf->pf_parse_ack_frame(buf, len, acki, 0));
+}
+
+
+#endif

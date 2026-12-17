@@ -68,11 +68,10 @@ ietf_v1_parse_packet_in_finish (lsquic_packet_in_t *packet_in,
 }
 
 
-/* Note: token size is not accounted for */
 static size_t
 ietf_v1_packout_header_size_long_by_flags (const struct lsquic_conn *lconn,
                 enum header_type header_type, enum packet_out_flags flags,
-                size_t dcid_len)
+                size_t dcid_len, size_t token_sz)
 {
     size_t sz;
     enum packno_bits packno_bits;
@@ -85,7 +84,8 @@ ietf_v1_packout_header_size_long_by_flags (const struct lsquic_conn *lconn,
        + dcid_len
        + 1 /* SCIL */
        + CN_SCID(lconn)->len
-       + (header_type == HETY_INITIAL)  /* Token length */
+       + (header_type == HETY_INITIAL
+                                    ? vint_size(token_sz) + token_sz : 0)
        + 2 /* Always use two bytes to encode payload length */
        + iquic_packno_bits2len(packno_bits)
        ;
@@ -139,14 +139,15 @@ ietf_v1_packout_header_size_short (enum packet_out_flags flags, size_t dcid_len)
 
 static size_t
 ietf_v1_packout_max_header_size (const struct lsquic_conn *lconn,
-    enum packet_out_flags flags, size_t dcid_len, enum header_type header_type)
+    enum packet_out_flags flags, size_t dcid_len, enum header_type header_type,
+    size_t token_sz)
 {
     if ((lconn->cn_flags & LSCONN_HANDSHAKE_DONE)
                                                 && header_type == HETY_SHORT)
         return ietf_v1_packout_header_size_short(flags, dcid_len);
     else
         return ietf_v1_packout_header_size_long_by_flags(lconn, header_type,
-                                                            flags, dcid_len);
+                                                flags, dcid_len, token_sz);
 }
 
 
@@ -700,7 +701,7 @@ ietf_v1_parse_ack_frame (const unsigned char *const buf, size_t buf_len,
         }
     }
 
-    if (i < sizeof(ack->ranges) / sizeof(ack->ranges[0]))
+    if (block_count < sizeof(ack->ranges) / sizeof(ack->ranges[0]))
     {
         ack->flags = 0;
         ack->n_ranges = block_count + 1;
@@ -905,9 +906,11 @@ ietf_v1_gen_connect_close_frame (unsigned char *buf, size_t buf_len,
 
     bits_reason = vint_val2bits(reason_len);
     bits_error = vint_val2bits(error_code);
+    /* Transport closes use zero for the triggering frame type.  See
+     * "Triggering Frame Type in CONNECTION_CLOSE" in docs/internals.rst.
+     */
     needed = 1 /* Type */ + (1 << bits_error)
            + (app_error ? 0 : 1) /* Frame type */
-        /* TODO: frame type instead of just zero */
            + (1 << bits_reason) + reason_len;
 
     if (buf_len < needed)
@@ -919,7 +922,7 @@ ietf_v1_gen_connect_close_frame (unsigned char *buf, size_t buf_len,
     vint_write(p, error_code, bits_error, 1 << bits_error);
     p += 1 << bits_error;
     if (!app_error)
-        *p++ = 0;   /* Frame type */ /* TODO */
+        *p++ = 0;   /* Frame type */
     vint_write(p, reason_len, bits_reason, 1 << bits_reason);
     p += 1 << bits_reason;
     if (reason_len)

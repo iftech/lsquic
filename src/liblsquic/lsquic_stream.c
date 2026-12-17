@@ -47,7 +47,7 @@
 #include "lsquic_bw_sampler.h"
 #include "lsquic_minmax.h"
 #include "lsquic_bbr.h"
-#include "lsquic_adaptive_cc.h"
+#include "lsquic_bbr3.h"
 #include "lsquic_send_ctl.h"
 #include "lsquic_headers.h"
 #include "lsquic_ev_log.h"
@@ -866,6 +866,9 @@ stream_readable_discard (struct lsquic_stream *stream)
     uint64_t toread;
     int fin;
 
+    if (stream->sm_qflags & SMQF_DRAIN_READ)
+        return 0;   /* A read callback may still hold the buffered frame. */
+
     while ((data_frame = stream->data_in->di_if->di_get_frame(
                                     stream->data_in, stream->read_offset)))
     {
@@ -878,9 +881,23 @@ stream_readable_discard (struct lsquic_stream *stream)
             break;
     }
 
+    if (stream->read_offset > lsquic_sfcw_get_read_off(&stream->fc))
+        lsquic_sfcw_set_read_off(&stream->fc, stream->read_offset);
     (void) maybe_switch_data_in(stream);
 
     return 0;   /* Never readable */
+}
+
+
+void
+lsquic_stream_drain_read (struct lsquic_stream *stream)
+{
+    assert(stream->sm_qflags & SMQF_DRAIN_READ);
+    stream->sm_qflags &= ~SMQF_DRAIN_READ;
+    if (!(stream->sm_qflags & SMQF_SERVICE_FLAGS))
+        TAILQ_REMOVE(&stream->conn_pub->service_streams, stream,
+                                                        next_service_stream);
+    stream_readable_discard(stream);
 }
 
 
@@ -1299,10 +1316,26 @@ lsquic_stream_rst_in (lsquic_stream_t *stream, uint64_t offset,
 }
 
 
+static void
+schedule_stream_reset (struct lsquic_stream *stream, uint64_t error_code)
+{
+    SM_HISTORY_APPEND(stream, SHE_RESET);
+    LSQ_INFO("reset, error code %"PRIu64, error_code);
+    stream->error_code = error_code;
+    if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
+        TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
+                                                        next_send_stream);
+    stream->sm_qflags &= ~SMQF_SEND_BLOCKED;
+    stream->sm_qflags |= SMQF_SEND_RST;
+}
+
+
 void
 lsquic_stream_stop_sending_in (struct lsquic_stream *stream,
                                                         uint64_t error_code)
 {
+    int response_scheduled = 0;
+
     if (stream->stream_flags & STREAM_SS_RECVD)
     {
         LSQ_DEBUG("ignore duplicate STOP_SENDING frame");
@@ -1312,32 +1345,41 @@ lsquic_stream_stop_sending_in (struct lsquic_stream *stream,
     SM_HISTORY_APPEND(stream, SHE_STOP_SENDIG_IN);
     stream->stream_flags |= STREAM_SS_RECVD;
 
+    /* [RFC 9000], Section 3.5.  Reset Data Sent streams immediately:
+     * elision can remove the last outstanding STREAM frame, including FIN.
+     * Queue the reset before either elision or an application close.
+     */
+    switch (lsquic_stream_sending_state(stream))
+    {
+    case SSS_READY:
+    case SSS_SEND:
+    case SSS_DATA_SENT:
+        if (!(stream->sm_qflags & SMQF_SEND_RST))
+        {
+            schedule_stream_reset(stream, error_code);
+            response_scheduled = 1;
+        }
+        break;
+    default:
+        break;
+    }
+
     if (stream->stream_if->on_reset && !(stream->sm_dflags & SMDF_ONRESET1)
                             && !(stream->stream_flags & STREAM_ONCLOSE_DONE))
     {
         stream->sm_peer_reset_code = error_code;
+        if (response_scheduled)
+            stream->sm_dflags |= SMDF_RESET_OVERRIDE;
         stream->stream_if->on_reset(stream, stream->st_ctx, 1);
+        stream->sm_dflags &= ~SMDF_RESET_OVERRIDE;
         stream->sm_dflags |= SMDF_ONRESET1;
     }
 
-    /* Let user collect error: */
-    maybe_conn_to_tickable_if_writeable(stream, 0);
-
-    lsquic_sfcw_consume_rem(&stream->fc);
     drop_buffered_data(stream);
     maybe_elide_stream_frames(stream);
 
-    if (!(stream->stream_flags & (STREAM_RST_SENT|STREAM_FIN_SENT))
-                                    && !(stream->sm_qflags & SMQF_SEND_RST))
-        stream_reset(stream, 0, 0);
-
-    if (stream->sm_qflags & SMQF_SEND_BLOCKED)
-    {
-        stream->sm_qflags &= ~SMQF_SEND_BLOCKED;
-        if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
-            TAILQ_REMOVE(&stream->conn_pub->sending_streams, stream, next_send_stream);
-    }
-
+    /* Elision may have removed the last delayed packet. */
+    maybe_conn_to_tickable_if_writeable(stream, 0);
     maybe_finish_stream(stream);
     maybe_schedule_call_on_close(stream);
 }
@@ -1529,7 +1571,7 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
 {
     struct data_frame *data_frame;
     size_t nread, toread, total_nread;
-    int short_read, processed_frames, read_fin;
+    int short_read, processed_frames, read_fin, hqfi_error;
 
     processed_frames = 0;
     total_nread = 0;
@@ -1562,6 +1604,10 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
             {
                 nread = readf(ctx, data_frame->df_data + data_frame->df_read_off,
                                                             toread, read_fin);
+                /* hq_read() can block or fail when do_filtering is false. */
+                hqfi_error = stream->sm_sfi
+                    && (stream->sm_hq_filter.hqfi_flags
+                                    & (HQFI_FLAG_BLOCKED|HQFI_FLAG_ERROR));
                 if (do_filtering && stream->sm_sfi)
                     stream->sm_sfi->sfi_decr_left(stream, nread);
                 data_frame->df_read_off += nread;
@@ -1570,7 +1616,11 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
                 short_read = nread < toread;
             }
             else
+            {
                 short_read = 0;
+                hqfi_error = stream->sm_sfi
+                    && (stream->sm_hq_filter.hqfi_flags & HQFI_FLAG_ERROR);
+            }
 
             if (data_frame->df_read_off == data_frame->df_size)
             {
@@ -1588,6 +1638,9 @@ read_data_frames (struct lsquic_stream *stream, int do_filtering,
                 }
             }
             else if (short_read)
+                goto end_while;
+
+            if (hqfi_error)
                 goto end_while;
         }
         while (data_frame);
@@ -1852,6 +1905,14 @@ stream_shutdown_read (lsquic_stream_t *stream)
         SM_HISTORY_APPEND(stream, SHE_SHUTDOWN_READ);
         stream->stream_flags |= STREAM_U_READ_DONE;
         stream->sm_readable = stream_readable_discard;
+        if (!stream->data_in->di_if->di_empty(stream->data_in))
+        {
+            if (!(stream->sm_qflags & SMQF_SERVICE_FLAGS))
+                TAILQ_INSERT_TAIL(&stream->conn_pub->service_streams, stream,
+                                                        next_service_stream);
+            stream->sm_qflags |= SMQF_DRAIN_READ;
+            maybe_conn_to_tickable(stream);
+        }
         stream_wantread(stream, 0);
         maybe_finish_stream(stream);
     }
@@ -2619,7 +2680,7 @@ lsquic_stream_flush_threshold (const struct lsquic_stream *stream,
         flags |= PO_LONGHEAD;
 
     packet_header_sz = lsquic_po_header_length(stream->conn_pub->lconn, flags,
-                            stream->conn_pub->path->np_dcid.len, HETY_SHORT);
+                        stream->conn_pub->path->np_dcid.len, HETY_SHORT, 0);
     stream_header_sz = stream->sm_frame_header_sz(stream, data_sz);
     tag_len = stream->conn_pub->lconn->cn_esf_c->esf_tag_len;
 
@@ -2630,6 +2691,12 @@ lsquic_stream_flush_threshold (const struct lsquic_stream *stream,
 
 
 #define COMMON_WRITE_CHECKS() do {                                          \
+    if (lsquic_stream_is_write_reset(stream))                               \
+    {                                                                       \
+        LSQ_INFO("Attempt to write to stream after it had been reset");     \
+        errno = ECONNRESET;                                                 \
+        return -1;                                                          \
+    }                                                                       \
     if ((stream->sm_bflags & SMBF_USE_HEADERS)                              \
             && (!(stream->stream_flags & STREAM_HEADERS_SENT)              \
                 || SSHS_BEGIN != stream->sm_send_headers_state))           \
@@ -2646,12 +2713,6 @@ lsquic_stream_flush_threshold (const struct lsquic_stream *stream,
             errno = EILSEQ;                                                 \
             return -1;                                                      \
         }                                                                   \
-    }                                                                       \
-    if (lsquic_stream_is_write_reset(stream))                               \
-    {                                                                       \
-        LSQ_INFO("Attempt to write to stream after it had been reset");     \
-        errno = ECONNRESET;                                                 \
-        return -1;                                                          \
     }                                                                       \
     if (stream->stream_flags & (STREAM_U_WRITE_DONE|STREAM_FIN_SENT))       \
     {                                                                       \
@@ -3190,7 +3251,10 @@ write_stream_frame (struct frame_gen_ctx *fg_ctx, const size_t size,
                 stream->tosend_off,
                 fg_ctx->fgc_fin(fg_ctx), size, fg_ctx->fgc_read, fg_ctx);
     if (len <= 0)
+    {
+        lsquic_send_ctl_maybe_cancel_idle_restart(send_ctl);
         return len;
+    }
 
 #if LSQUIC_CONN_STATS
     stream->conn_pub->conn_stats->out.stream_frames += 1;
@@ -3199,8 +3263,7 @@ write_stream_frame (struct frame_gen_ctx *fg_ctx, const size_t size,
 #endif
     EV_LOG_GENERATED_STREAM_FRAME(LSQUIC_LOG_CONN_ID, pf,
                             packet_out->po_data + packet_out->po_data_sz, len);
-    lsquic_send_ctl_incr_pack_sz(send_ctl, packet_out, len);
-    packet_out->po_frame_types |= 1 << QUIC_FRAME_STREAM;
+    lsquic_send_ctl_incr_pack_sz(send_ctl, packet_out, len, QUIC_FRAME_STREAM);
     if (0 == lsquic_packet_out_avail(packet_out))
         packet_out->po_flags |= PO_STREAM_END;
     s = lsquic_packet_out_add_stream(packet_out, stream->conn_pub->mm,
@@ -3356,8 +3419,7 @@ stream_write_to_packet_crypto (struct frame_gen_ctx *fg_ctx, const size_t size)
 
     EV_LOG_GENERATED_CRYPTO_FRAME(LSQUIC_LOG_CONN_ID, pf,
                             packet_out->po_data + packet_out->po_data_sz, len);
-    lsquic_send_ctl_incr_pack_sz(send_ctl, packet_out, len);
-    packet_out->po_frame_types |= 1 << QUIC_FRAME_CRYPTO;
+    lsquic_send_ctl_incr_pack_sz(send_ctl, packet_out, len, QUIC_FRAME_CRYPTO);
     s = lsquic_packet_out_add_stream(packet_out, stream->conn_pub->mm,
                                      stream, QUIC_FRAME_CRYPTO, off, len);
     if (s != 0)
@@ -4386,20 +4448,9 @@ stream_reset (struct lsquic_stream *stream, uint64_t error_code, int do_close)
         return;
     }
 
-    SM_HISTORY_APPEND(stream, SHE_RESET);
-
-    LSQ_INFO("reset, error code %"PRIu64, error_code);
-    stream->error_code = error_code;
-
-    if (!(stream->sm_qflags & SMQF_SENDING_FLAGS))
-        TAILQ_INSERT_TAIL(&stream->conn_pub->sending_streams, stream,
-                                                        next_send_stream);
-    /* In IETF QUIC a write reset leaves the receive direction intact. */
-    if (stream->sm_bflags & SMBF_IETF)
-        stream->sm_qflags &= ~SMQF_SEND_BLOCKED;
-    else
-        stream->sm_qflags &= ~SMQF_SENDING_FLAGS;
-    stream->sm_qflags |= SMQF_SEND_RST;
+    schedule_stream_reset(stream, error_code);
+    if (!(stream->sm_bflags & SMBF_IETF))
+        stream->sm_qflags &= ~(SMQF_SEND_WUF|SMQF_SEND_STOP_SENDING);
 
     if (stream->sm_qflags & SMQF_QPACK_DEC)
     {
@@ -4485,7 +4536,12 @@ lsquic_stream_reset (lsquic_stream_t *stream, uint64_t error_code)
     if (lsquic_stream_is_closed(stream))
         return 0;
 
-    if (!stream_is_incoming_unidir(stream))
+    if (stream->sm_dflags & SMDF_RESET_OVERRIDE)
+    {
+        stream->error_code = error_code;
+        stream->sm_dflags &= ~SMDF_RESET_OVERRIDE;
+    }
+    else if (!stream_is_incoming_unidir(stream))
         lsquic_stream_maybe_reset(stream, error_code, 0);
     if (!(stream->stream_flags & STREAM_U_READ_DONE))
         stream->sm_read_shutdown_code = error_code;
@@ -5147,6 +5203,18 @@ hq_read (void *ctx, const unsigned char *buf, size_t sz, int fin)
                 case LQRHS_BLOCKED:
                     stream->sm_qflags |= SMQF_QPACK_DEC;
                     filter->hqfi_flags |= HQFI_FLAG_BLOCKED;
+                    if (filter->hqfi_left == 0)
+                    {
+                        /* Delta Base must follow Required Insert Count.
+                         * Keep the blocked context for cancellation.
+                         */
+                        filter->hqfi_flags |= HQFI_FLAG_ERROR;
+                        lconn = stream->conn_pub->lconn;
+                        lconn->cn_if->ci_abort_error(lconn, 1,
+                            HEC_QPACK_DECOMPRESSION_FAILED,
+                            "incomplete QPACK prefix on stream %"PRIu64,
+                            stream->id);
+                    }
                     goto end;
                 default:
                     assert(LQRHS_ERROR == rhs);
@@ -5214,7 +5282,9 @@ hq_filter_readable (struct lsquic_stream *stream)
     struct hq_filter *const filter = &stream->sm_hq_filter;
     ssize_t nread;
 
-    if (filter->hqfi_flags & HQFI_FLAG_BLOCKED)
+    if (filter->hqfi_flags & HQFI_FLAG_ERROR)
+        return 1;
+    else if (filter->hqfi_flags & HQFI_FLAG_BLOCKED)
         return 0;
 
     if (!hq_filter_readable_now(stream))
@@ -5242,6 +5312,21 @@ hq_filter_df (struct lsquic_stream *stream, struct data_frame *data_frame)
     struct hq_filter *const filter = &stream->sm_hq_filter;
     size_t nr;
 
+    if (filter->hqfi_flags & HQFI_FLAG_ERROR)
+        goto err;
+    if (filter->hqfi_flags & HQFI_FLAG_BLOCKED)
+    {
+        if ((stream->stream_flags & STREAM_FIN_RECVD)
+                && stream->sm_fin_off - stream->read_offset < filter->hqfi_left)
+        {
+            static const unsigned char empty[] = "";
+
+            /* Report truncation without resuming the blocked decoder. */
+            hq_read(stream, empty, 0, 1);
+            goto err;
+        }
+        return 0;
+    }
     if (stream->sm_hset_queue_is_full(stream))
         return 0;
 
@@ -5279,6 +5364,7 @@ hq_filter_df (struct lsquic_stream *stream, struct data_frame *data_frame)
     }
     else
     {
+  err:
         data_frame->df_read_off = data_frame->df_size;
         return 0;
     }

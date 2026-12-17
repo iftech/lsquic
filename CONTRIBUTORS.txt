@@ -50,6 +50,15 @@ to the LiteSpeed QUIC and HTTP/3 Library:
     - Jiří Szkandera -- Bug fixes
     - 이윤진(Lee Yunjin) -- Bug fixes
     - Lukas Kastern -- UB fixes
+    - Gabriel Cruz -- Knobs to change keepalive PING behavior
+    - Waqas Ahmed -- Spec compliance fix
+    - Nikolas Gauder -- Bug fixes
+    - Gaurav Jadhav -- Bug fixes
+    - litonglab -- BBR-Copilot congestion controller
+    - Lucas Schnack -- Vulnerability reports
+    - Etan Kissling -- Vulnerability reports
+    - Thomas Coratger -- Spec compliance fix
+    - Ankit Rawat -- Bug fixes
 
 Thank you!
 

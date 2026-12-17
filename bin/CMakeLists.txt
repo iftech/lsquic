@@ -20,6 +20,8 @@ IF(MSVC)
     ENDIF()
     LIST(APPEND LIBS ws2_32)
     LIST(APPEND LIBS iphlpapi)
+    # Static libevent uses BCryptGenRandom on Windows.
+    LIST(APPEND LIBS bcrypt)
     LIST(APPEND LIBS ${GETOPT_LIB})
 ENDIF()
 
@@ -34,6 +36,8 @@ add_executable(duck_server duck_server.c prog.c test_common.c test_cert.c)
 add_executable(duck_client duck_client.c prog.c test_common.c test_cert.c)
 add_executable(perf_client perf_client.c prog.c test_common.c test_cert.c)
 add_executable(perf_server perf_server.c prog.c test_common.c test_cert.c)
+add_executable(cbr_server cbr_server.c prog.c test_common.c test_cert.c)
+add_executable(cbr_client cbr_client.c prog.c test_common.c test_cert.c)
 
 
 IF (NOT MSVC)
@@ -69,12 +73,23 @@ TARGET_LINK_LIBRARIES(duck_server ${LIBS})
 TARGET_LINK_LIBRARIES(duck_client ${LIBS})
 TARGET_LINK_LIBRARIES(perf_client ${LIBS})
 TARGET_LINK_LIBRARIES(perf_server ${LIBS})
+TARGET_LINK_LIBRARIES(cbr_server ${LIBS})
+TARGET_LINK_LIBRARIES(cbr_client ${LIBS})
 
 
 INCLUDE(CheckFunctionExists)
 CHECK_FUNCTION_EXISTS(sendmmsg HAVE_SENDMMSG)
 CHECK_FUNCTION_EXISTS(recvmmsg HAVE_RECVMMSG)
 CHECK_FUNCTION_EXISTS(open_memstream HAVE_OPEN_MEMSTREAM)
+
+INCLUDE(CheckCSourceCompiles)
+INCLUDE(CMakePushCheckState)
+CMAKE_PUSH_CHECK_STATE(RESET)
+SET(CMAKE_REQUIRED_INCLUDES "${EVENT_INCLUDE_DIR}")
+CHECK_C_SOURCE_COMPILES("#include <event2/event.h>
+int main(void) { return EVENT_BASE_FLAG_PRECISE_TIMER; }"
+    HAVE_EVENT_PRECISE_TIMER)
+CMAKE_POP_CHECK_STATE()
 
 
 INCLUDE(CheckSymbolExists)
